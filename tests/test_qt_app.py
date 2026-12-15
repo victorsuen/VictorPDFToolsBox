@@ -12,7 +12,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox, QPushButton, QTabWidget
 
-from pdf_core import MarkupAnnotation, TextBlock
+from pdf_core import EraseMark, MarkupAnnotation, TextBlock
 from document_workspace import DocumentWorkspace
 from runtime_deps import RuntimeDependency
 from qt_app import (
@@ -333,6 +333,19 @@ class QtAppTests(unittest.TestCase):
         self.assertEqual(window.erase_page_input.text(), "2")
         self.assertEqual(window.text_edit_page_input.text(), "2")
 
+    def test_advanced_thumb_follows_the_annotation_preview(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        before = window.advanced_page_list.item(0).icon().cacheKey()
+        window.set_annotation_shape("comment")
+        window.annotation_text_input.setPlainText("附註")
+        window.set_annotation_position_from_click(QPoint(200, 400))
+        after = window.advanced_page_list.item(0).icon().cacheKey()
+        self.assertNotEqual(before, after)
+        self.assertFalse(window.advanced_page_list.item(0).icon().isNull())
+
     def test_annotation_page_leave_queues_placed_text(self):
         window = VictorPdfToolsQt()
         window.set_annotation_pdf(self.source)
@@ -455,6 +468,132 @@ class QtAppTests(unittest.TestCase):
         self.assertEqual(captured["markup_count"], 1)
         self.assertEqual(len(window.annotation_items), 1)
         self.assertEqual(len(window.markup_items), 1)
+
+    def test_callout_pages_save_keeps_only_pages_with_notes(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        window.set_annotation_shape("comment")
+        window.annotation_text_input.setPlainText("請改這句")
+        window.set_annotation_position_from_click(QPoint(120, 200))
+        window.annotation_items.append(
+            {
+                "page_index": 2,
+                "text": "第二處",
+                "shape": "callout",
+                "font_size": 12,
+                "cover": False,
+                "font_key": "helvetica",
+                "bold": False,
+                "color_rgb": (0.0, 0.0, 0.0),
+                "pdf_x": 40,
+                "pdf_y": 80,
+                "rect_width": 120,
+                "rect_height": 32,
+                "pointer_x": 40,
+                "pointer_y": 40,
+            }
+        )
+        window.markup_items.append((1, MarkupAnnotation("highlight", 10, 20, 80, 90)))
+        window.erase_marks.append(EraseMark(page_index=4, kind="rect", color_rgb=(1, 1, 1), points=((0, 0), (10, 10)), radius=4))
+
+        self.assertEqual(window.callout_page_indexes(), [0, 2])
+        labels = [
+            button.text()
+            for button in window.findChildren(QPushButton)
+            if button.text() == "另存有附註的頁"
+        ]
+        self.assertEqual(labels, ["另存有附註的頁"])
+
+        target = Path(self.temp_dir.name) / "notes.pdf"
+        captured = {}
+
+        def fake_extract(
+            source,
+            target,
+            page_indexes,
+            overlays=None,
+            erase_marks=None,
+            markups=None,
+            password="",
+            remove_content=True,
+            stamp_original_pages=False,
+        ):
+            captured["pages"] = list(page_indexes)
+            captured["overlay_pages"] = [int(item.get("page_index", -1)) for item in overlays or []]
+            captured["overlay_shapes"] = [item.get("shape") for item in overlays or []]
+            captured["markup_count"] = len(markups or [])
+            captured["erase_count"] = len(erase_marks or [])
+            captured["stamp"] = stamp_original_pages
+            Path(target).write_bytes(Path(source).read_bytes())
+            return len(page_indexes)
+
+        with patch("qt_app.QFileDialog.getSaveFileName", return_value=(str(target), "PDF files (*.pdf)")):
+            with patch("qt_app.apply_edits_and_extract_pages", side_effect=fake_extract):
+                with patch.object(window, "open_pdf_as_new_tab"):
+                    window.save_callout_pages_pdf()
+
+        self.assertEqual(captured["pages"], [0, 2])
+        self.assertEqual(captured["overlay_pages"], [2, 0])
+        self.assertEqual(set(captured["overlay_shapes"]), {"callout", "comment"})
+        self.assertEqual(captured["markup_count"], 0)
+        self.assertEqual(captured["erase_count"], 0)
+        self.assertTrue(captured["stamp"])
+        list_text = target.with_suffix(".txt").read_text(encoding="utf-8")
+        self.assertIn("原第 1 頁", list_text)
+        self.assertIn("1. 請改這句", list_text)
+        self.assertIn("原第 3 頁", list_text)
+        self.assertIn("1. 第二處", list_text)
+        self.assertNotIn("原第 2 頁", list_text)
+        self.assertIn("第 1、3 頁", window.statusBar().currentMessage())
+        self.assertIn("清單：notes.txt", window.statusBar().currentMessage())
+        restore_labels = [
+            button.text()
+            for button in window.findChildren(QPushButton)
+            if button.text() == "按原來頁碼放回"
+        ]
+        self.assertEqual(restore_labels, ["按原來頁碼放回"])
+
+    def test_callout_handoff_list_follows_extract_order_and_page_position(self):
+        window = VictorPdfToolsQt()
+        overlays = [
+            {"page_index": 4, "shape": "comment", "text": "下面", "pointer_x": 30, "pointer_y": 80},
+            {"page_index": 4, "shape": "comment", "text": "上面", "pointer_x": 20, "pointer_y": 600},
+            {"page_index": 4, "shape": "box", "text": "不是附註", "pointer_y": 700},
+            {"page_index": 1, "shape": "callout", "text": "先抽出", "pointer_x": 10, "pointer_y": 100},
+        ]
+        markups = [(4, MarkupAnnotation("comment", 40, 300, 90, 340, contents="中間"))]
+        text = window.callout_handoff_list([1, 4], overlays, markups)
+        self.assertLess(text.index("原第 2 頁"), text.index("先抽出"))
+        self.assertLess(text.index("先抽出"), text.index("原第 5 頁"))
+        self.assertLess(text.index("原第 5 頁"), text.index("1. 上面"))
+        self.assertLess(text.index("1. 上面"), text.index("2. 中間"))
+        self.assertLess(text.index("2. 中間"), text.index("3. 下面"))
+        self.assertNotIn("不是附註", text)
+
+    def test_restore_callout_pages_uses_original_labels(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        target = Path(self.temp_dir.name) / "back.pdf"
+        returned = Path(self.temp_dir.name) / "returned.pdf"
+        captured = {}
+
+        def fake_replace(source, returned_path, target_path, password="", returned_password=""):
+            captured["returned"] = Path(returned_path)
+            captured["target"] = Path(target_path)
+            Path(target_path).write_bytes(Path(source).read_bytes())
+            return [1, 3]
+
+        with patch("qt_app.QFileDialog.getOpenFileName", return_value=(str(returned), "PDF files (*.pdf)")):
+            with patch("qt_app.QFileDialog.getSaveFileName", return_value=(str(target), "PDF files (*.pdf)")):
+                with patch("qt_app.replace_pages_by_original_labels", side_effect=fake_replace):
+                    with patch.object(window, "open_pdf_as_new_tab"):
+                        window.restore_callout_pages_pdf()
+
+        self.assertEqual(captured["returned"], returned)
+        self.assertEqual(captured["target"], target)
+        self.assertIn("第 1、3 頁", window.statusBar().currentMessage())
 
     def test_text_edit_tab_loads_pdf(self):
         window = VictorPdfToolsQt()
@@ -1691,10 +1830,165 @@ class QtAppTests(unittest.TestCase):
         self.assertTrue(window.annotation_preview_label.pointer_enabled)
 
         window.set_annotation_position_from_click(QPoint(80, 450))
+        self.assertEqual(window.annotation_items, [])
+        self.assertEqual(window.annotation_text_input.toPlainText(), "how are u")
         clicked = window.annotation_style_values()
         self.assertAlmostEqual(clicked["pdf_x"], box_x, delta=1)
-        self.assertAlmostEqual(clicked["pdf_y"], box_y, delta=1)
-        self.assertAlmostEqual(clicked["pointer_x"], 80.0, delta=1)
+        self.assertAlmostEqual(clicked["pointer_x"], 100.0, delta=1)
+        self.assertFalse(window._annotation_place_armed)
+
+    def test_annotation_page_accepts_several_callouts_and_highlight(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.set_annotation_shape("comment")
+        window.annotation_items.clear()
+        window._reset_live_annotation_placement()
+        window.annotation_text_input.setPlainText("第一個")
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        window.set_annotation_position_from_click(QPoint(220, 520))
+        window.set_annotation_position_from_click(QPoint(140, 400))
+        self.assertEqual(window.annotation_items, [])
+        window.prepare_another_annotation()
+        window.set_annotation_position_from_click(QPoint(140, 400))
+        window.annotation_text_input.setPlainText("第二個")
+        window.prepare_another_annotation()
+        window.set_annotation_position_from_click(QPoint(80, 300))
+
+        self.assertEqual([item["text"] for item in window.annotation_items], ["第一個", "第二個"])
+        self.assertTrue(all(item["page_index"] == 0 for item in window.annotation_items))
+        self.assertTrue(window._annotation_placed)
+        self.assertAlmostEqual(window.annotation_style_values()["pointer_x"], 80.0, delta=1)
+
+        highlight = window.annotation_canvas_tool_group.button(1)
+        self.assertEqual(highlight.property("canvas_tool"), "highlight")
+        highlight.click()
+        self.assertEqual(window.annotation_canvas_tool, "highlight")
+        window.set_annotation_from_drag(QPoint(40, 40), QPoint(180, 90))
+        self.assertEqual(len(window.markup_items), 1)
+        self.assertEqual(window.markup_items[0][0], 0)
+        self.assertEqual(window.markup_items[0][1].kind, "highlight")
+        self.assertEqual([item["text"] for item in window.annotation_items], ["第一個", "第二個"])
+
+        cover = window.annotation_canvas_tool_group.button(6)
+        self.assertEqual(cover.property("canvas_tool"), "cover")
+        cover.click()
+        window.set_annotation_from_drag(QPoint(30, 120), QPoint(160, 180))
+        self.assertEqual(len(window.erase_marks), 1)
+        self.assertEqual(window.erase_marks[0].kind, "rect")
+        self.assertEqual(window.erase_marks[0].page_index, 0)
+
+    def test_comment_arrow_lands_on_the_clicked_point(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        window.annotation_text_input.setPlainText("第一個")
+        window.set_annotation_shape("comment")
+
+        self.assertIsNotNone(window.annotation_shape_list.currentItem())
+        self.assertEqual(window.annotation_shape(), "comment")
+        self.assertFalse(window._annotation_placed)
+        self.assertTrue(window._annotation_place_armed)
+        self.assertEqual(window.annotation_items, [])
+
+        window.set_annotation_position_from_click(QPoint(220, 480))
+        placed = window.annotation_style_values()
+        self.assertAlmostEqual(placed["pointer_x"], 220.0, delta=1)
+        self.assertAlmostEqual(placed["pointer_y"], 320.0, delta=1)
+        self.assertTrue(window._annotation_placed)
+        self.assertIsNone(window.annotation_shape_list.currentItem())
+        self.assertFalse(window._annotation_place_armed)
+        self.assertEqual(window.annotation_items, [])
+
+        window.set_annotation_position_from_click(QPoint(40, 40))
+        self.assertEqual(window.annotation_items, [])
+        self.assertAlmostEqual(window.annotation_style_values()["pointer_x"], 220.0, delta=1)
+
+        window.set_annotation_shape("comment")
+        self.assertIsNotNone(window.annotation_shape_list.currentItem())
+        self.assertEqual(window.annotation_items, [])
+        self.assertTrue(window._annotation_place_armed)
+        self.assertAlmostEqual(window.annotation_style_values()["pointer_x"], 220.0, delta=1)
+
+        window.set_annotation_position_from_click(QPoint(80, 300))
+        self.assertEqual([item["text"] for item in window.annotation_items], ["第一個"])
+        self.assertAlmostEqual(window.annotation_items[0]["pointer_x"], 220.0, delta=1)
+        second = window.annotation_style_values()
+        self.assertAlmostEqual(second["pointer_x"], 80.0, delta=1)
+        self.assertAlmostEqual(second["pointer_y"], 500.0, delta=1)
+        self.assertIsNone(window.annotation_shape_list.currentItem())
+
+    def test_short_callout_drag_keeps_arrow_on_the_press_point(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        window.set_annotation_shape("comment")
+        window.set_annotation_from_drag(QPoint(200, 400), QPoint(210, 408))
+
+        style = window.annotation_style_values()
+        self.assertAlmostEqual(style["pointer_x"], 200.0, delta=1)
+        self.assertAlmostEqual(style["pointer_y"], 400.0, delta=1)
+        self.assertAlmostEqual(style["pdf_y"], 400.0 + 16.0 + 12.0, delta=1)
+
+    def test_blank_callout_is_kept_without_placeholder_text(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        window.set_annotation_shape("comment")
+        window.annotation_text_input.clear()
+        window.annotation_repeat_checkbox.setChecked(True)
+        window.set_annotation_position_from_click(QPoint(200, 400))
+        window.set_annotation_position_from_click(QPoint(80, 200))
+
+        self.assertEqual(window.annotation_items[0]["text"], "")
+        self.assertNotIn("註解", window.annotation_items[0]["text"])
+        self.assertEqual(window.annotation_item_list.item(0).text(), "第 1 頁 · （空白）")
+        self.assertTrue(window._annotation_place_armed)
+        self.assertIsNotNone(window.annotation_shape_list.currentItem())
+        overlays = window.pending_annotation_overlays()
+        self.assertTrue(any(item.get("text") == "" and item.get("shape") == "comment" for item in overlays))
+
+    def test_new_comment_does_not_restyle_existing_callout(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        window.set_annotation_shape("callout")
+        window.annotation_text_input.setPlainText("舊的")
+        window.set_annotation_position_from_click(QPoint(200, 400))
+        self.assertEqual(window.annotation_style_values()["shape"], "callout")
+
+        window.set_annotation_shape("comment")
+
+        self.assertEqual(window.annotation_items[0]["shape"], "callout")
+        self.assertEqual(window.annotation_items[0]["text"], "舊的")
+        self.assertAlmostEqual(window.annotation_items[0]["pointer_x"], 200.0, delta=1)
+        self.assertFalse(window._annotation_placed)
+        window.annotation_text_input.setPlainText("新的")
+        window.set_annotation_position_from_click(QPoint(80, 220))
+
+        self.assertEqual(window.annotation_items[0]["shape"], "callout")
+        self.assertEqual(window.annotation_items[0]["text"], "舊的")
+        self.assertEqual(window.annotation_style_values()["shape"], "comment")
+        self.assertEqual(window.annotation_text_input.toPlainText(), "新的")
+        self.assertAlmostEqual(window.annotation_style_values()["pointer_x"], 80.0, delta=1)
+
+    def test_callout_ghost_follows_the_pointer_until_click(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        window.set_annotation_shape("comment")
+        window.preview_annotation_ghost(QPoint(180, 260))
+
+        self.assertEqual(window.annotation_preview_label.ghost_point, QPoint(180, 260))
+        window.annotation_preview_label.repaint()
+        window.set_annotation_position_from_click(QPoint(180, 260))
+        self.assertIsNone(window.annotation_preview_label.ghost_point)
+        self.assertFalse(window._annotation_place_armed)
 
     def test_annotation_comment_places_cranked_arrow(self):
         window = VictorPdfToolsQt()
@@ -1985,6 +2279,8 @@ class QtAppTests(unittest.TestCase):
         window = VictorPdfToolsQt()
         window.set_annotation_pdf(self.source)
         window.set_annotation_shape("comment")
+        window.annotation_items.clear()
+        window._reset_live_annotation_placement()
         window.annotation_text_input.setPlainText("附註內容")
         window.annotation_page_size = (600.0, 800.0)
         window.annotation_preview_image = _white_image(600, 800)
@@ -2028,6 +2324,8 @@ class QtAppTests(unittest.TestCase):
         window = VictorPdfToolsQt()
         window.set_annotation_pdf(self.source)
         window.set_annotation_shape("comment")
+        window.annotation_items.clear()
+        window._reset_live_annotation_placement()
         window.annotation_text_input.setPlainText("AB")
         window.annotation_page_size = (600.0, 800.0)
         window.annotation_preview_image = _white_image(600, 800)
@@ -2084,9 +2382,43 @@ class QtAppTests(unittest.TestCase):
 
         window.set_annotation_position_from_click(chrome)
 
-        self.assertEqual(len(window.annotation_items), 1)
+        self.assertEqual(len(window.annotation_items), 2)
+        self.assertEqual(window._annotation_editing_index, 0)
+        self.assertEqual(window.annotation_text_input.toPlainText(), "附註內容")
         self.assertTrue(window.annotation_preview_label.pending_box_delete)
         self.assertEqual(window.annotation_item_list.currentRow(), 0)
+        window.annotation_text_input.setPlainText("改過")
+        self.assertEqual(
+            [item["text"] for item in window.pending_annotation_overlays()],
+            ["改過", "附註內容"],
+        )
+
+    def test_clicking_queued_callout_edits_that_note_without_duplicating(self):
+        window = VictorPdfToolsQt()
+        window.set_annotation_pdf(self.source)
+        window.set_annotation_shape("comment")
+        window.annotation_text_input.setPlainText("第一個")
+        window.annotation_page_size = (600.0, 800.0)
+        window.annotation_preview_image = _white_image(600, 800)
+        window.set_annotation_position_from_click(QPoint(200, 500))
+        window.prepare_another_annotation()
+        window.set_annotation_position_from_click(QPoint(80, 200))
+        window.annotation_text_input.setPlainText("第二個")
+        rect = window.annotation_image_box_rect(window.annotation_items[0])
+        window.set_annotation_position_from_click(QPoint(rect.left() + 1, rect.top() + 1))
+
+        self.assertEqual(window.annotation_text_input.toPlainText(), "第一個")
+        self.assertEqual(window._annotation_editing_index, 0)
+        window.annotation_text_input.setPlainText("改第一個")
+        self.assertEqual(
+            [item["text"] for item in window.pending_annotation_overlays()],
+            ["改第一個", "第二個"],
+        )
+        window.delete_current_annotation_box()
+        self.assertEqual(
+            [item["text"] for item in window.pending_annotation_overlays()],
+            ["第二個"],
+        )
 
     def test_erase_chrome_click_then_delete_removes_text_box(self):
         window = VictorPdfToolsQt()
@@ -2181,6 +2513,8 @@ class QtAppTests(unittest.TestCase):
         window = VictorPdfToolsQt()
         window.set_annotation_pdf(self.source)
         window.set_annotation_shape("comment")
+        window.annotation_items.clear()
+        window._reset_live_annotation_placement()
         window.annotation_text_input.setPlainText("註解")
         window.annotation_page_size = (600.0, 800.0)
         window.annotation_preview_image = _white_image(600, 800)
@@ -2201,6 +2535,8 @@ class QtAppTests(unittest.TestCase):
         window = VictorPdfToolsQt()
         window.set_annotation_pdf(self.source)
         window.set_annotation_shape("comment")
+        window.annotation_items.clear()
+        window._reset_live_annotation_placement()
         window.annotation_text_input.setPlainText("註解")
         window.annotation_page_size = (600.0, 800.0)
         window.annotation_preview_image = _white_image(600, 800)

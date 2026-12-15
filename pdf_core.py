@@ -626,12 +626,7 @@ def extract_pdf_pages(source: Path, target: Path, pages_spec: str, password: str
     extract_pdf_page_indexes(source, target, pages, password)
 
 
-def extract_pdf_page_indexes(
-    source: Path,
-    target: Path,
-    page_indexes: list[int],
-    password: str = "",
-) -> int:
+def _selectable_page_indexes(source: Path, page_indexes: list[int], password: str = "") -> list[int]:
     reader = open_reader(source, password)
     page_count = len(reader.pages)
     indexes: list[int] = []
@@ -642,6 +637,17 @@ def extract_pdf_page_indexes(
             continue
         seen.add(index)
         indexes.append(index)
+    return indexes
+
+
+def extract_pdf_page_indexes(
+    source: Path,
+    target: Path,
+    page_indexes: list[int],
+    password: str = "",
+) -> int:
+    reader = open_reader(source, password)
+    indexes = _selectable_page_indexes(source, page_indexes, password)
     if not indexes:
         raise ValueError("沒有可擷取的頁面。")
     writer = PdfWriter()
@@ -649,6 +655,251 @@ def extract_pdf_page_indexes(
         writer.add_page(reader.pages[index])
     write_pdf(writer, target)
     return len(indexes)
+
+
+ORIGINAL_PAGE_SUBJECT = "victor-original-page"
+EXTRACT_PAGE_SUBJECT = "victor-extract-page"
+_ORIGINAL_PAGE_RE = re.compile(r"原第\s*(\d+)\s*頁")
+
+
+def _page_label_width(label: str, fontsize: float) -> float:
+    try:
+        return float(fitz.get_text_length(label, fontname="china-t", fontsize=fontsize)) + 28.0
+    except Exception:
+        return max(84.0, fontsize * len(label) + 28.0)
+
+
+def _add_page_label_annot(page, label: str, rect, subject: str, title: str) -> None:
+    annot = page.add_freetext_annot(
+        rect,
+        label,
+        fontsize=9,
+        fontname="china-t",
+        text_color=(0.45, 0.12, 0.12),
+        fill_color=(1, 0.98, 0.96),
+        border_width=0.4,
+        align=fitz.TEXT_ALIGN_CENTER,
+    )
+    annot.set_info(title=title, content=label, subject=subject)
+    annot.set_flags(fitz.PDF_ANNOT_IS_PRINT)
+    annot.update(
+        fontsize=9,
+        fontname="china-t",
+        text_color=(0.45, 0.12, 0.12),
+        fill_color=(1, 0.98, 0.96),
+    )
+
+
+def _open_fitz_document(path: Path, password: str = ""):
+    ensure_pymupdf_available()
+    document = fitz.open(str(path))
+    if document.needs_pass:
+        if not password or not document.authenticate(password):
+            document.close()
+            raise ValueError(f"{Path(path).name} 已加密，請輸入密碼。")
+    return document
+
+
+def _original_page_number_from_text(text: str) -> int | None:
+    match = _ORIGINAL_PAGE_RE.search(text or "")
+    if not match:
+        return None
+    number = int(match.group(1))
+    return number if number >= 1 else None
+
+
+def _annotation_original_page_number(annot) -> int | None:
+    info = annot.info or {}
+    subject = str(info.get("subject") or "")
+    title = str(info.get("title") or "")
+    if subject != ORIGINAL_PAGE_SUBJECT and title != "VictorOriginalPage":
+        return None
+    return _original_page_number_from_text(str(info.get("content") or ""))
+
+
+def _is_handoff_page_label(annot) -> bool:
+    info = annot.info or {}
+    subject = str(info.get("subject") or "")
+    title = str(info.get("title") or "")
+    return subject in {ORIGINAL_PAGE_SUBJECT, EXTRACT_PAGE_SUBJECT} or title in {
+        "VictorOriginalPage",
+        "VictorExtractPage",
+    }
+
+
+def _burned_original_page_rects(page) -> list:
+    """Page-number labels written into the page, at the bottom or the old top-right."""
+
+    hits = []
+    height = float(page.rect.height)
+    width = float(page.rect.width)
+    for block in page.get_text("dict").get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                if _original_page_number_from_text(span.get("text") or "") is None:
+                    continue
+                rect = fitz.Rect(span["bbox"])
+                top_right = rect.y1 <= 40 and rect.x0 >= width * 0.35
+                bottom = rect.y0 >= height - 40
+                if top_right or bottom:
+                    hits.append(rect)
+    return hits
+
+
+def _page_original_number(page) -> int | None:
+    for annot in page.annots() or []:
+        number = _annotation_original_page_number(annot)
+        if number is not None:
+            return number
+    for rect in _burned_original_page_rects(page):
+        number = _original_page_number_from_text(page.get_textbox(rect))
+        if number is not None:
+            return number
+    return None
+
+
+def stamp_original_page_labels(target: Path, original_page_numbers: list[int]) -> None:
+    """Print each extracted page's original number at the bottom, in an embedded font."""
+
+    ensure_pymupdf_available()
+    target = Path(target)
+    document = fitz.open(str(target))
+    temp = target.with_name(f"{target.name}.stamping")
+    saved = False
+    try:
+        fontfile = resolve_cjk_font_file(False)
+        count = min(len(original_page_numbers), document.page_count)
+        for index in range(count):
+            page = document[index]
+            label = f"原第 {int(original_page_numbers[index])} 頁"
+            fontname = "china-t"
+            if fontfile:
+                page.insert_font(fontname="origpage", fontfile=fontfile)
+                fontname = "origpage"
+                width = float(fitz.Font(fontfile=fontfile).text_length(label, fontsize=9))
+            else:
+                width = _page_label_width(label, 9)
+            x = max(8.0, (float(page.rect.width) - width) / 2)
+            page.insert_text(
+                fitz.Point(x, float(page.rect.height) - 14),
+                label,
+                fontsize=9,
+                fontname=fontname,
+                color=(0.45, 0.12, 0.12),
+            )
+        document.save(str(temp), garbage=4, deflate=True)
+        saved = True
+    finally:
+        document.close()
+        if not saved and temp.exists():
+            temp.unlink(missing_ok=True)
+    if saved:
+        temp.replace(target)
+
+
+def original_page_numbers(path: Path, password: str = "") -> list[int]:
+    """Read the bottom original page number from each page of a handed-back PDF."""
+
+    document = _open_fitz_document(path, password)
+    try:
+        numbers: list[int] = []
+        for index, page in enumerate(document):
+            number = _page_original_number(page)
+            if number is None:
+                raise ValueError(f"交回的第 {index + 1} 頁底部沒有原來頁碼，無法放回。")
+            numbers.append(number)
+    finally:
+        document.close()
+    seen: set[int] = set()
+    for number in numbers:
+        if number in seen:
+            raise ValueError(f"原第 {number} 頁出現了兩次。")
+        seen.add(number)
+    return numbers
+
+
+def strip_original_page_labels(source: Path, target: Path, password: str = "") -> None:
+    """Remove the handoff page-number marks, including older text burned into the corner."""
+
+    document = _open_fitz_document(source, password)
+    target = Path(target)
+    temp = target.with_name(f"{target.name}.stripping")
+    saved = False
+    try:
+        for page in document:
+            for annot in list(page.annots() or []):
+                if _is_handoff_page_label(annot):
+                    page.delete_annot(annot)
+            rects = _burned_original_page_rects(page)
+            for rect in rects:
+                page.add_redact_annot(rect, fill=(1, 1, 1))
+            if rects:
+                page.apply_redactions(images=0, graphics=0, text=0)
+        document.save(str(temp), garbage=4, deflate=True)
+        saved = True
+    finally:
+        document.close()
+        if not saved and temp.exists():
+            temp.unlink(missing_ok=True)
+    if saved:
+        temp.replace(target)
+
+
+def replace_pages_by_original_labels(
+    source: Path,
+    returned: Path,
+    target: Path,
+    password: str = "",
+    returned_password: str = "",
+) -> list[int]:
+    """Put handed-back pages into ``source`` using each page's bottom original number."""
+
+    numbers = original_page_numbers(returned, returned_password)
+    source_reader = open_reader(source, password)
+    source_count = len(source_reader.pages)
+    for index, number in enumerate(numbers):
+        if number > source_count:
+            raise ValueError(
+                f"交回的第 {index + 1} 頁標成原第 {number} 頁，原文件只有 {source_count} 頁。"
+            )
+    handle = tempfile.NamedTemporaryFile(suffix=".pdf", prefix="return_pages_", delete=False)
+    handle.close()
+    cleaned = Path(handle.name)
+    output = Path(target)
+    same_as_source = output.resolve() == Path(source).resolve()
+    write_target = output
+    spill = None
+    if same_as_source:
+        spill_handle = tempfile.NamedTemporaryFile(suffix=".pdf", prefix="return_out_", delete=False)
+        spill_handle.close()
+        spill = Path(spill_handle.name)
+        write_target = spill
+    try:
+        strip_original_page_labels(returned, cleaned, returned_password)
+        cleaned_reader = open_reader(cleaned)
+        if len(cleaned_reader.pages) != len(numbers):
+            raise ValueError("移除頁碼後頁數改變，已停止放回。")
+        by_original = {number: cleaned_reader.pages[index] for index, number in enumerate(numbers)}
+        writer = PdfWriter()
+        replaced: list[int] = []
+        for index in range(source_count):
+            number = index + 1
+            page = by_original.get(number)
+            if page is None:
+                writer.add_page(source_reader.pages[index])
+            else:
+                writer.add_page(page)
+                replaced.append(number)
+        write_pdf(writer, write_target)
+        if spill is not None:
+            spill.replace(output)
+        return replaced
+    finally:
+        cleaned.unlink(missing_ok=True)
+        if spill is not None and spill.exists():
+            spill.unlink(missing_ok=True)
 
 
 def apply_edits_and_extract_pages(
@@ -661,6 +912,7 @@ def apply_edits_and_extract_pages(
     markups: list[tuple[int, MarkupAnnotation]] | None = None,
     password: str = "",
     remove_content: bool = True,
+    stamp_original_pages: bool = False,
 ) -> int:
     """Apply pending overlays/markups, then write only the edited pages."""
 
@@ -678,7 +930,7 @@ def apply_edits_and_extract_pages(
     if not wanted:
         raise ValueError("沒有可擷取的修改頁。")
     if not overlays and not erase_marks and not markups:
-        return extract_pdf_page_indexes(source, target, wanted, password)
+        return _extract_pages_and_maybe_stamp(source, target, wanted, password, stamp_original_pages)
 
     temps: list[Path] = []
     current = Path(source)
@@ -707,13 +959,27 @@ def apply_edits_and_extract_pages(
             apply_markup_annotations(current, temp, markups, current_password)
             current = temp
             current_password = ""
-        return extract_pdf_page_indexes(current, target, wanted, current_password)
+        return _extract_pages_and_maybe_stamp(current, target, wanted, current_password, stamp_original_pages)
     finally:
         for path in temps:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def _extract_pages_and_maybe_stamp(
+    source: Path,
+    target: Path,
+    page_indexes: list[int],
+    password: str,
+    stamp_original_pages: bool,
+) -> int:
+    kept = _selectable_page_indexes(source, page_indexes, password)
+    count = extract_pdf_page_indexes(source, target, kept, password)
+    if stamp_original_pages:
+        stamp_original_page_labels(target, [index + 1 for index in kept])
+    return count
 
 
 def delete_pdf_pages(source: Path, target: Path, pages_spec: str, password: str = "") -> None:
@@ -4281,6 +4547,121 @@ def resolve_cjk_font_file(bold: bool = False) -> str | None:
     return None
 
 
+def _pdf_to_fitz(page, x: float, y: float) -> fitz.Point:
+    return fitz.Point(float(x), float(page.rect.height) - float(y))
+
+
+def _paint_callout_on_page(
+    target: Path,
+    page_index: int,
+    markup: MarkupAnnotation,
+    font_size: int,
+    bold: bool,
+    password: str = "",
+) -> None:
+    """Draw the note onto the page itself so every PDF viewer shows the same picture."""
+
+    document = _open_fitz_document(target, password)
+    temp = Path(target).with_name(f"{Path(target).name}.callout")
+    saved = False
+    try:
+        _draw_callout_markup(document[page_index], markup, font_size, bold)
+        document.save(str(temp), garbage=4, deflate=True)
+        saved = True
+    finally:
+        document.close()
+        if not saved and temp.exists():
+            temp.unlink(missing_ok=True)
+    if saved:
+        temp.replace(target)
+
+
+def _draw_callout_markup(page, markup: MarkupAnnotation, font_size: int, bold: bool) -> None:
+    layout = callout_layout(markup)
+    stroke = tuple(markup.color_rgb)
+    fill = resolve_annotation_fill(markup.color_rgb, markup.fill_rgb, markup.fill_none)
+    box = fitz.Rect(
+        layout.left,
+        float(page.rect.height) - layout.top,
+        layout.right,
+        float(page.rect.height) - layout.bottom,
+    )
+    shape = page.new_shape()
+    if markup.kind in {"speech", "cloud"}:
+        points = [_pdf_to_fitz(page, x, y) for x, y in layout.vertices]
+        shape.draw_polyline(points)
+        shape.finish(color=stroke, fill=fill, width=1.2, closePath=True)
+        line: tuple[tuple[float, float], ...] = ()
+        tip = layout.pointer
+        previous = layout.attach
+    elif markup.kind == "comment" and layout.path:
+        shape.draw_rect(box)
+        shape.finish(color=stroke, fill=fill, width=1.4)
+        line = layout.path
+        tip = layout.path[-1]
+        previous = layout.path[-2]
+    else:
+        shape.draw_rect(box)
+        shape.finish(color=stroke, fill=fill, width=1.2)
+        line = (layout.attach, layout.pointer)
+        tip = layout.pointer
+        previous = layout.attach
+    if line:
+        shape.draw_polyline([_pdf_to_fitz(page, x, y) for x, y in line])
+        shape.finish(color=stroke, width=1.3, closePath=False)
+        head = _polyline_arrowhead(tip, previous)
+        shape.draw_polyline([_pdf_to_fitz(page, x, y) for x, y in head])
+        shape.finish(color=stroke, fill=stroke, closePath=True, width=0.4)
+    shape.commit()
+    if not layout.text:
+        return
+    fontfile = resolve_cjk_font_file(bold)
+    fontname = "china-t"
+    if fontfile:
+        page.insert_font(fontname="note-cjk", fontfile=fontfile)
+        fontname = "note-cjk"
+    page.insert_textbox(
+        fitz.Rect(box.x0 + 6, box.y0 + 4, box.x1 - 6, box.y1 - 3),
+        layout.text,
+        fontsize=float(max(font_size, 8)),
+        fontname=fontname,
+        color=stroke,
+        align=fitz.TEXT_ALIGN_LEFT,
+    )
+
+
+def _fill_color_or_white(annot) -> tuple[float, float, float]:
+    fill = (annot.colors or {}).get("fill")
+    if isinstance(fill, (list, tuple)) and len(fill) >= 3:
+        return (float(fill[0]), float(fill[1]), float(fill[2]))
+    return (1.0, 1.0, 1.0)
+
+
+def _write_overlay_text_into_freetext(page, rect, text: str, font_size: int, color_rgb: tuple[float, float, float]) -> bool:
+    """Put note text into the callout itself so the box fill cannot cover it."""
+
+    wrote = False
+    for annot in list(page.annots() or []):
+        if annot.type[0] != fitz.PDF_ANNOT_FREE_TEXT:
+            continue
+        info = annot.info or {}
+        if str(info.get("subject") or "") in {ORIGINAL_PAGE_SUBJECT, EXTRACT_PAGE_SUBJECT}:
+            continue
+        if str(info.get("content") or "").strip():
+            continue
+        if not fitz.Rect(annot.rect).intersects(rect):
+            continue
+        annot.set_info(content=text)
+        annot.update(
+            fontsize=float(max(font_size, 8)),
+            fontname="china-t",
+            text_color=tuple(color_rgb),
+            fill_color=_fill_color_or_white(annot),
+        )
+        wrote = True
+    return wrote
+
+
 def _embed_overlay_text(
     target: Path,
     page_index: int,
@@ -4304,6 +4685,13 @@ def _embed_overlay_text(
         page = document[page_index]
         page_height = float(page.rect.height)
         rect = fitz.Rect(x + 2, page_height - (y + height) + 1, x + width - 2, page_height - y - 1)
+        if _write_overlay_text_into_freetext(page, rect, text, font_size, color_rgb):
+            temp_target = target.with_name(f"{target.stem}.overlay-tmp{target.suffix}")
+            document.save(str(temp_target), garbage=4, deflate=True)
+            document.close()
+            document = None
+            temp_target.replace(target)
+            return
         kwargs: dict = {
             "color": color_rgb,
             "align": fitz.TEXT_ALIGN_LEFT,
@@ -4326,8 +4714,6 @@ def _embed_overlay_text(
             point = fitz.Point(rect.x0, min(rect.y1 - 1, rect.y0 + fontsize))
             insert_kwargs = {key: value for key, value in kwargs.items() if key != "align"}
             page.insert_text(point, text, fontsize=max(fontsize * 0.75, 8), **insert_kwargs)
-        if hasattr(document, "subset_fonts"):
-            document.subset_fonts()
         temp_target = target.with_name(f"{target.stem}.overlay-tmp{target.suffix}")
         document.save(str(temp_target), garbage=4, deflate=True)
         document.close()
@@ -4377,7 +4763,8 @@ def add_text_overlay_annotation(
     reader = open_reader(source, password)
     if page_index < 0 or page_index >= len(reader.pages):
         raise ValueError("頁碼超出範圍。")
-    if not text.strip():
+    shape = (shape or "box").strip().lower()
+    if not text.strip() and shape not in CALLOUT_KINDS:
         raise ValueError("請輸入要加入的文字。")
 
     writer = PdfWriter()
@@ -4387,7 +4774,6 @@ def add_text_overlay_annotation(
     rect_width = max(float(cover_width), 80.0)
     rect_height = max(float(cover_height), text_height)
 
-    shape = (shape or "box").strip().lower()
     embed_text = overlay_needs_embedded_font(text, font_key)
     if shape in CALLOUT_KINDS:
         pointer_x, pointer_y = pointer if pointer is not None else (x + rect_width / 2.0, y - 16.0)
@@ -4398,7 +4784,7 @@ def add_text_overlay_annotation(
             x1=x,
             y1=y,
             color_rgb=color_rgb,
-            contents="" if embed_text else text,
+            contents=text,
             box_width=rect_width,
             box_height=rect_height,
             fill_rgb=fill_rgb,
@@ -4406,26 +4792,12 @@ def add_text_overlay_annotation(
         )
         da = build_annotation_da(font_key, font_size, bold, color_rgb)
         for annotation in iter_markup_pdf_annotations(markup):
+            annotation[NameObject("/F")] = NumberObject(2)
             if annotation.get("/Subtype") == "/FreeText":
-                if embed_text:
-                    annotation[NameObject("/Contents")] = TextStringObject("")
                 annotation[NameObject("/DA")] = TextStringObject(da)
             add_annotation_to_page(writer, page, annotation)
         write_pdf(writer, target)
-        if embed_text:
-            _embed_overlay_text(
-                target,
-                page_index,
-                x,
-                y,
-                rect_width,
-                rect_height,
-                text,
-                font_size,
-                bold,
-                color_rgb,
-                password,
-            )
+        _paint_callout_on_page(target, page_index, markup, font_size, bold, password)
         return
 
     if shape == "rect":
@@ -5110,6 +5482,32 @@ def _speech_vertices(
     return ((left, bottom), (right, bottom), (right, top), (left, top), a1, (px, py), a2)
 
 
+def _cloud_edge_scallops(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    outward_x: float,
+    outward_y: float,
+    bump: float,
+) -> list[tuple[float, float]]:
+    length = math.hypot(x1 - x0, y1 - y0)
+    count = max(int(round(length / max(bump * 2.4, 22.0))), 1)
+    points: list[tuple[float, float]] = []
+    steps = 5
+    for index in range(count):
+        for step in range(1, steps + 1):
+            along = (index + step / steps) / count
+            bulge = math.sin(math.pi * step / steps) * bump
+            points.append(
+                (
+                    x0 + (x1 - x0) * along + outward_x * bulge,
+                    y0 + (y1 - y0) * along + outward_y * bulge,
+                )
+            )
+    return points
+
+
 def _cloud_vertices(
     left: float,
     bottom: float,
@@ -5118,19 +5516,19 @@ def _cloud_vertices(
     px: float,
     py: float,
 ) -> tuple[tuple[float, float], ...]:
-    cx = (left + right) / 2.0
-    cy = (bottom + top) / 2.0
-    rx = max((right - left) / 2.0, 8.0) * 1.06
-    ry = max((top - bottom) / 2.0, 8.0) * 1.18
-    count = 28
-    points = []
-    for index in range(count):
-        angle = index / count * 2.0 * math.pi
-        bump = 1.0 + 0.16 * math.cos(index * 2.15)
-        points.append((cx + rx * bump * math.cos(angle), cy + ry * bump * math.sin(angle)))
-    nearest = min(range(count), key=lambda index: (points[index][0] - px) ** 2 + (points[index][1] - py) ** 2)
-    points[nearest] = (px, py)
-    return tuple(points)
+    width = max(right - left, 24.0)
+    height = max(top - bottom, 18.0)
+    bump = min(16.0, width / 5.0, height / 2.4)
+    points = (
+        _cloud_edge_scallops(left, bottom, right, bottom, 0.0, -1.0, bump)
+        + _cloud_edge_scallops(right, bottom, right, top, 1.0, 0.0, bump)
+        + _cloud_edge_scallops(right, top, left, top, 0.0, 1.0, bump)
+        + _cloud_edge_scallops(left, top, left, bottom, -1.0, 0.0, bump)
+    )
+    if left <= px <= right and bottom <= py <= top:
+        return tuple(points)
+    nearest = min(range(len(points)), key=lambda index: (points[index][0] - px) ** 2 + (points[index][1] - py) ** 2)
+    return tuple(points[: nearest + 1] + [(px, py)] + points[nearest + 1 :])
 
 
 def callout_layout(markup: MarkupAnnotation) -> CalloutLayout:
@@ -5157,7 +5555,7 @@ def callout_layout(markup: MarkupAnnotation) -> CalloutLayout:
         bottom = cy - height / 2.0
         top = cy + height / 2.0
     attach = _closest_point_on_rect(px, py, left, bottom, right, top)
-    text = (markup.contents or "").strip() or "註解"
+    text = (markup.contents or "").strip()
     vertices = (
         _cloud_vertices(left, bottom, right, top, px, py)
         if markup.kind == "cloud"
@@ -5285,15 +5683,8 @@ def paint_callout_markup(draw, markup: MarkupAnnotation, to_image, draw_text: bo
         pointer = image_point(*layout.pointer)
         attach = image_point(*layout.attach)
         draw.line([attach, pointer], fill=outline, width=2)
-        size = 7
-        draw.polygon(
-            [
-                pointer,
-                (pointer[0] - size, pointer[1] - size),
-                (pointer[0] + size, pointer[1] - size),
-            ],
-            fill=outline,
-        )
+        head = _polyline_arrowhead(layout.pointer, layout.attach)
+        draw.polygon([image_point(x, y) for x, y in head], fill=outline)
     else:
         if fill is None:
             draw.polygon([image_point(x, y) for x, y in layout.vertices], outline=outline)
@@ -5310,7 +5701,6 @@ def paint_callout_markup(draw, markup: MarkupAnnotation, to_image, draw_text: bo
 
 def _build_freetext_callout(markup: MarkupAnnotation) -> DictionaryObject:
     layout = callout_layout(markup)
-    color = _color_array(markup.color_rgb)
     fill = resolve_annotation_fill(markup.color_rgb, markup.fill_rgb, markup.fill_none)
     annotation = DictionaryObject(
         {
@@ -5327,7 +5717,6 @@ def _build_freetext_callout(markup: MarkupAnnotation) -> DictionaryObject:
             ),
             NameObject("/Contents"): TextStringObject(layout.text),
             NameObject("/DA"): TextStringObject("/Helv 10 Tf 0 0 0 rg"),
-            NameObject("/C"): color,
             NameObject("/CL"): ArrayObject(
                 [
                     FloatObject(layout.pointer[0]),
@@ -5343,8 +5732,9 @@ def _build_freetext_callout(markup: MarkupAnnotation) -> DictionaryObject:
             NameObject("/F"): NumberObject(4),
         }
     )
+    # FreeText /C is the background. The text colour stays in /DA.
     if fill is not None:
-        annotation[NameObject("/IC")] = _color_array(fill)
+        annotation[NameObject("/C")] = _color_array(fill)
     return annotation
 
 

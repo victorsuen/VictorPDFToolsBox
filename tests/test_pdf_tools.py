@@ -204,6 +204,244 @@ class PdfToolsTests(unittest.TestCase):
         self.assertEqual(len(reader.pages), 1)
         annots = reader.pages[0].get("/Annots")
         self.assertTrue(annots)
+        self.assertNotIn("原第", reader.pages[0].extract_text() or "")
+
+    def test_extract_stamps_original_page_numbers(self):
+        import fitz
+
+        source = Path(self.temp_dir.name) / "source.pdf"
+        target = Path(self.temp_dir.name) / "stamped.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=300, height=400)
+        writer.add_blank_page(width=300, height=400)
+        writer.add_blank_page(width=300, height=400)
+        with source.open("wb") as stream:
+            writer.write(stream)
+
+        count = apply_edits_and_extract_pages(
+            source,
+            target,
+            [0, 2],
+            stamp_original_pages=True,
+        )
+        self.assertEqual(count, 2)
+        document = fitz.open(str(target))
+        try:
+            bottoms = []
+            for page in document:
+                self.assertIn(f"原第 {len(bottoms) * 2 + 1} 頁", page.get_text())
+                for block in page.get_text("dict")["blocks"]:
+                    if block.get("type") != 0:
+                        continue
+                    for line in block["lines"]:
+                        for span in line["spans"]:
+                            if "原第" in (span.get("text") or ""):
+                                bottoms.append(span["bbox"][1])
+        finally:
+            document.close()
+        self.assertEqual(len(bottoms), 2)
+        self.assertTrue(all(y > 360 for y in bottoms))
+        self.assertIn("原第 1 頁", PdfReader(str(target)).pages[0].extract_text() or "")
+        self.assertNotIn("原第 2 頁", "\n".join(page.extract_text() or "" for page in PdfReader(str(target)).pages))
+
+    def test_extracted_callout_keeps_note_text_visible(self):
+        import fitz
+
+        source = Path(self.temp_dir.name) / "source.pdf"
+        target = Path(self.temp_dir.name) / "notes.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=500, height=700)
+        with source.open("wb") as stream:
+            writer.write(stream)
+        document = fitz.open(str(source))
+        document[0].insert_text(fitz.Point(72, 80), "正文保留", fontsize=14, fontname="china-t")
+        document.saveIncr()
+        document.close()
+
+        apply_edits_and_extract_pages(
+            source,
+            target,
+            [0],
+            overlays=[
+                {
+                    "page_index": 0,
+                    "text": "請改這句",
+                    "shape": "comment",
+                    "font_size": 14,
+                    "cover": False,
+                    "font_key": "cjk",
+                    "bold": False,
+                    "color_rgb": (0.0, 0.0, 0.0),
+                    "pdf_x": 180,
+                    "pdf_y": 560,
+                    "rect_width": 180,
+                    "rect_height": 40,
+                    "pointer_x": 220,
+                    "pointer_y": 500,
+                    "fill_rgb": (1, 1, 1),
+                    "fill_none": False,
+                },
+                {
+                    "page_index": 0,
+                    "text": "454",
+                    "shape": "callout",
+                    "font_size": 14,
+                    "cover": False,
+                    "font_key": "cjk",
+                    "bold": False,
+                    "color_rgb": (0.1, 0.1, 0.1),
+                    "pdf_x": 250,
+                    "pdf_y": 420,
+                    "rect_width": 150,
+                    "rect_height": 36,
+                    "pointer_x": 300,
+                    "pointer_y": 360,
+                    "fill_rgb": (1, 1, 1),
+                    "fill_none": False,
+                },
+            ],
+            stamp_original_pages=True,
+        )
+        import pypdfium2 as pdfium
+
+        viewer = pdfium.PdfDocument(str(target))
+        try:
+            visible = viewer[0].get_textpage().get_text_bounded()
+        finally:
+            viewer.close()
+        self.assertIn("正文保留", visible)
+        self.assertIn("請改這句", visible)
+        self.assertIn("454", visible)
+        self.assertIn("原第 1 頁", visible)
+
+    def test_callout_box_stays_white_when_text_is_black(self):
+        import fitz
+
+        source = Path(self.temp_dir.name) / "source.pdf"
+        target = Path(self.temp_dir.name) / "callout.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=500, height=700)
+        with source.open("wb") as stream:
+            writer.write(stream)
+        add_text_overlay_annotations(
+            source,
+            target,
+            [
+                {
+                    "page_index": 0,
+                    "text": "654564646",
+                    "shape": "callout",
+                    "font_size": 16,
+                    "cover": False,
+                    "font_key": "helvetica",
+                    "bold": False,
+                    "color_rgb": (0.0, 0.0, 0.0),
+                    "pdf_x": 160,
+                    "pdf_y": 500,
+                    "rect_width": 200,
+                    "rect_height": 36,
+                    "pointer_x": 250,
+                    "pointer_y": 430,
+                    "fill_rgb": (1.0, 1.0, 1.0),
+                    "fill_none": False,
+                }
+            ],
+        )
+        reader = PdfReader(str(target))
+        annot = reader.pages[0]["/Annots"][0].get_object()
+        self.assertEqual([float(value) for value in annot["/C"]], [1.0, 1.0, 1.0])
+        self.assertNotIn("/IC", annot)
+        x0, y0, x1, y1 = [float(value) for value in annot["/Rect"]]
+        document = fitz.open(str(target))
+        try:
+            page_height = float(document[0].rect.height)
+            pixmap = document[0].get_pixmap(
+                matrix=fitz.Matrix(2, 2),
+                clip=fitz.Rect(x1 - 28, page_height - y1 + 8, x1 - 8, page_height - y1 + 20),
+                annots=True,
+            )
+            red, green, blue = pixmap.pixel(1, 1)[:3]
+        finally:
+            document.close()
+        self.assertGreater(red, 200)
+        self.assertGreater(green, 200)
+        self.assertGreater(blue, 200)
+
+    def test_replace_pages_by_original_labels_puts_pages_back_and_strips_marks(self):
+        import fitz
+
+        from pdf_core import replace_pages_by_original_labels
+
+        source = Path(self.temp_dir.name) / "source.pdf"
+        extracted = Path(self.temp_dir.name) / "extracted.pdf"
+        target = Path(self.temp_dir.name) / "restored.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=400)
+        writer.add_blank_page(width=120, height=400)
+        writer.add_blank_page(width=140, height=400)
+        with source.open("wb") as stream:
+            writer.write(stream)
+
+        apply_edits_and_extract_pages(source, extracted, [0, 2], stamp_original_pages=True)
+        document = fitz.open(str(extracted))
+        document[0].insert_text(fitz.Point(30, 80), "EDITED", fontsize=12, fontname="helv")
+        document[1].insert_text(fitz.Point(30, 80), "TAIL", fontsize=12, fontname="helv")
+        changed = extracted.with_name("extracted-edited.pdf")
+        document.save(str(changed))
+        document.close()
+
+        replaced = replace_pages_by_original_labels(source, changed, target)
+        self.assertEqual(replaced, [1, 3])
+        restored = fitz.open(str(target))
+        try:
+            self.assertEqual(restored.page_count, 3)
+            self.assertIn("EDITED", restored[0].get_text())
+            self.assertNotIn("原第", restored[0].get_text())
+            self.assertAlmostEqual(restored[1].rect.width, 120)
+            self.assertNotIn("EDITED", restored[1].get_text())
+            self.assertIn("TAIL", restored[2].get_text())
+            self.assertNotIn("原第", restored[2].get_text())
+            self.assertFalse(any(restored[0].annots() or []))
+        finally:
+            restored.close()
+
+    def test_replace_pages_reads_older_burned_corner_label(self):
+        import fitz
+
+        from pdf_core import replace_pages_by_original_labels
+
+        source = Path(self.temp_dir.name) / "burn-source.pdf"
+        returned = Path(self.temp_dir.name) / "burn-returned.pdf"
+        target = Path(self.temp_dir.name) / "burn-restored.pdf"
+        writer = PdfWriter()
+        for width in (100, 120, 140):
+            writer.add_blank_page(width=width, height=400)
+        with source.open("wb") as stream:
+            writer.write(stream)
+        returned_writer = PdfWriter()
+        returned_writer.add_blank_page(width=300, height=400)
+        returned_writer.add_blank_page(width=300, height=400)
+        with returned.open("wb") as stream:
+            returned_writer.write(stream)
+        document = fitz.open(str(returned))
+        document[0].insert_text(fitz.Point(document[0].rect.width - 80, 16), "原第 1 頁", fontsize=9, fontname="china-t")
+        document[1].insert_text(fitz.Point(document[1].rect.width - 80, 16), "原第 3 頁", fontsize=9, fontname="china-t")
+        document[0].insert_text(fitz.Point(20, 80), "KEEP", fontsize=12, fontname="helv")
+        document[1].insert_text(fitz.Point(20, 80), "TAIL", fontsize=12, fontname="helv")
+        document.saveIncr()
+        document.close()
+
+        replaced = replace_pages_by_original_labels(source, returned, target)
+        self.assertEqual(replaced, [1, 3])
+        restored = fitz.open(str(target))
+        try:
+            self.assertIn("KEEP", restored[0].get_text())
+            self.assertNotIn("原第", restored[0].get_text())
+            self.assertAlmostEqual(restored[1].rect.width, 120)
+            self.assertNotIn("KEEP", restored[1].get_text())
+            self.assertIn("TAIL", restored[2].get_text())
+        finally:
+            restored.close()
 
     def test_build_annotation_da_supports_bold_and_color(self):
         self.assertEqual(
@@ -432,6 +670,50 @@ class PdfToolsTests(unittest.TestCase):
         polyline = next(item.get_object() for item in annots if str(item.get_object().get("/Subtype")) == "/PolyLine")
         vertices = [float(value) for value in polyline.get("/Vertices")]
         self.assertEqual(len(vertices), 8)
+        import fitz
+
+        document = fitz.open(str(target))
+        try:
+            lines = []
+            for drawing in document[0].get_drawings():
+                for item in drawing.get("items") or []:
+                    if item[0] == "l":
+                        lines.append((item[1].x, item[1].y, item[2].x, item[2].y))
+        finally:
+            document.close()
+        diagonals = [
+            line
+            for line in lines
+            if abs(line[2] - line[0]) > 20 and abs(line[3] - line[1]) > 20
+        ]
+        self.assertEqual(diagonals, [])
+
+    def test_add_text_overlay_comment_keeps_blank_text(self):
+        source = Path(self.temp_dir.name) / "source.pdf"
+        target = Path(self.temp_dir.name) / "target.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=300, height=400)
+        with source.open("wb") as stream:
+            writer.write(stream)
+
+        add_text_overlay_annotation(
+            source=source,
+            target=target,
+            page_index=0,
+            x=90,
+            y=220,
+            text="",
+            font_size=12,
+            cover_original=False,
+            cover_width=160,
+            cover_height=36,
+            shape="comment",
+            pointer=(40, 180),
+        )
+
+        annots = PdfReader(str(target)).pages[0].get("/Annots")
+        freetext = next(item.get_object() for item in annots if str(item.get_object().get("/Subtype")) == "/FreeText")
+        self.assertEqual(str(freetext.get("/Contents") or ""), "")
 
     def test_resolve_annotation_fill_supports_none_and_custom(self):
         self.assertIsNone(resolve_annotation_fill((0, 0, 0), fill_none=True))

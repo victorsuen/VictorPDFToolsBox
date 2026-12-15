@@ -17,6 +17,7 @@ from PySide6.QtGui import QAction, QColor, QCursor, QDrag, QDragEnterEvent, QDro
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -96,6 +97,7 @@ from pdf_core import (
     callout_layout,
     comment_box_from_pointer,
     comment_polyline,
+    _polyline_arrowhead,
     crop_pdf_pages,
     extract_outline,
     iter_system_font_files,
@@ -118,6 +120,7 @@ from pdf_core import (
     add_signature_image,
     add_text_stamp,
     replace_pdf_pages,
+    replace_pages_by_original_labels,
     secure_redact_query,
     split_pdf_by_bookmarks,
     delete_pdf_pages,
@@ -663,6 +666,8 @@ class AnnotationPreviewLabel(PreviewImageLabel):
     pasteRequested = Signal()
     undoRequested = Signal()
     deleteRequested = Signal()
+    hoverMoved = Signal(QPoint)
+    hoverLeft = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -677,6 +682,8 @@ class AnnotationPreviewLabel(PreviewImageLabel):
         self.pointer_enabled = False
         self.elbow_enabled = False
         self.pending_box_delete = False
+        self.ghost_point: QPoint | None = None
+        self.ghost_paint = None
         self._start: QPoint | None = None
         self._current: QPoint | None = None
         self._mode: str | None = None
@@ -722,8 +729,6 @@ class AnnotationPreviewLabel(PreviewImageLabel):
             return Qt.SizeHorCursor
         if self._box_contains(point):
             return Qt.SizeAllCursor
-        if self.pointer_enabled:
-            return Qt.PointingHandCursor
         return Qt.CrossCursor
 
     def mousePressEvent(self, event) -> None:
@@ -746,12 +751,10 @@ class AnnotationPreviewLabel(PreviewImageLabel):
             self._mode = "move"
             self._handle = None
             arm_box_delete(self)
-        elif self.pointer_enabled:
-            self._mode = "pointer"
-            self._handle = None
         else:
             self._mode = "place"
             self._handle = None
+        self.ghost_point = None
         self.update()
         super().mousePressEvent(event)
 
@@ -769,6 +772,8 @@ class AnnotationPreviewLabel(PreviewImageLabel):
             elif self._mode == "elbow":
                 self.elbowMoved.emit(point)
             self.update()
+        else:
+            self.hoverMoved.emit(point)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -822,15 +827,22 @@ class AnnotationPreviewLabel(PreviewImageLabel):
     def leaveEvent(self, event) -> None:
         if self._start is None:
             self.unsetCursor()
+            self.hoverLeft.emit()
         super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        if self._mode == "place" and self._start is not None and self._current is not None:
-            painter = QPainter(self)
+        needs_band = self._mode == "place" and self._start is not None and self._current is not None
+        needs_ghost = self.ghost_point is not None and self.ghost_paint is not None
+        if not needs_band and not needs_ghost:
+            return
+        painter = QPainter(self)
+        if needs_band:
             painter.setPen(QPen(self.band_color, 2, Qt.DashLine))
             painter.drawLine(self._start, self._current)
-            painter.end()
+        if needs_ghost:
+            self.ghost_paint(painter, self.ghost_point)
+        painter.end()
 
 
 class TextEditPreviewLabel(PreviewImageLabel):
@@ -1811,7 +1823,13 @@ class VictorPdfToolsQt(QMainWindow):
         self.annotation_box_pdf: tuple[float, float] | None = None
         self.annotation_box_locked = False
         self.annotation_items: list[dict] = []
+        self.annotation_canvas_tool = "text"
+        self._annotation_place_armed = False
+        self._annotation_shape_hold: str | None = None
+        self._annotation_live_shape: str | None = None
+        self._annotation_shape_press_was_current = False
         self._annotation_placed = False
+        self._annotation_editing_index: int | None = None
         self._annotation_manual_size = False
         self._fitting_annotation_box = False
         self._annotation_resize_snapshot: tuple[float, float, float, float] | None = None
@@ -2057,7 +2075,10 @@ class VictorPdfToolsQt(QMainWindow):
         advanced_layout = QVBoxLayout(advanced_root)
         advanced_layout.setContentsMargins(0, 8, 0, 0)
         advanced_layout.setSpacing(6)
-        share_hint = QLabel("將 PDF 拖到進階任一頁即可共用；拖左邊分隔線可拉寬縮圖。左側縮圖可換頁編輯，各工具都可改完多頁後才另存。")
+        share_hint = QLabel(
+            "同一份 PDF、同一頁會共用修改：文字附註、螢光、白底遮擋、裁切、橡皮擦和文字編輯都留在這一頁。"
+            "拖左邊分隔線可拉寬縮圖。左側縮圖可換頁，改完多頁後再另存。"
+        )
         share_hint.setObjectName("muted")
         share_hint.setWordWrap(True)
         advanced_layout.addWidget(share_hint)
@@ -2734,10 +2755,42 @@ class VictorPdfToolsQt(QMainWindow):
         top.addStretch(1)
         left.addLayout(top)
 
+        tool_host = QWidget()
+        tool_row = FlowLayout(tool_host, margin=0, hspacing=6, vspacing=6)
+        tool_row.addWidget(QLabel("這一頁"))
+        self.annotation_canvas_tool_group = QButtonGroup(self)
+        self.annotation_canvas_tool_group.setExclusive(True)
+        for tool_index, (tool_id, label) in enumerate(
+            (
+                ("text", "文字／附註"),
+                ("highlight", "螢光"),
+                ("underline", "底線"),
+                ("strikeout", "刪除線"),
+                ("rect", "矩形"),
+                ("arrow", "箭頭"),
+                ("cover", "白底遮擋"),
+            )
+        ):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setProperty("canvas_tool", tool_id)
+            button.setStyleSheet("QPushButton:checked { background: #128576; color: white; }")
+            prevent_button_clip(button)
+            if tool_id == "text":
+                button.setChecked(True)
+                button.clicked.connect(self.prepare_another_annotation)
+            self.annotation_canvas_tool_group.addButton(button, tool_index)
+            tool_row.addWidget(button)
+        self.annotation_canvas_tool_group.idClicked.connect(self._on_annotation_canvas_tool_changed)
+        left.addWidget(tool_host)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(False)
         scroll.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.annotation_preview_label = AnnotationPreviewLabel()
+        self.annotation_preview_label.ghost_paint = self.paint_annotation_ghost
+        self.annotation_preview_label.hoverMoved.connect(self.preview_annotation_ghost)
+        self.annotation_preview_label.hoverLeft.connect(lambda: self._set_annotation_ghost(None))
         self.annotation_preview_label.positionClicked.connect(self.set_annotation_position_from_click)
         self.annotation_preview_label.rectDrawn.connect(self.set_annotation_from_drag)
         self.annotation_preview_label.boxResized.connect(self.resize_annotation_box_from_handle)
@@ -2781,8 +2834,14 @@ class VictorPdfToolsQt(QMainWindow):
             item.setTextAlignment(Qt.AlignHCenter | Qt.AlignBottom)
             self.annotation_shape_list.addItem(item)
         self.annotation_shape_list.setCurrentRow(0)
+        self.annotation_shape_list.itemPressed.connect(self._on_annotation_shape_pressed)
+        self.annotation_shape_list.itemClicked.connect(self._on_annotation_shape_clicked)
         self.annotation_shape_list.currentItemChanged.connect(lambda *_args: self.on_annotation_shape_changed())
         side_layout.addWidget(self.annotation_shape_list)
+        self.annotation_repeat_checkbox = QCheckBox("連續附註")
+        self.annotation_repeat_checkbox.setToolTip("預設關閉。打開後，每點一次頁面就再加一個附註，不用再點右側「附註框」。")
+        self.annotation_repeat_checkbox.toggled.connect(self._on_annotation_repeat_toggled)
+        side_layout.addWidget(self.annotation_repeat_checkbox)
 
         side_layout.addWidget(QLabel("標註文字"))
         self.annotation_text_input = QTextEdit()
@@ -2883,8 +2942,19 @@ class VictorPdfToolsQt(QMainWindow):
         save_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         changed_button = self.add_button(side_layout, "另存有修改的頁", self.save_changed_pages_pdf)
         changed_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        callout_pages_button = self.add_button(side_layout, "另存有附註的頁", self.save_callout_pages_pdf)
+        callout_pages_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        callout_pages_button.setToolTip("只抽出有附註的頁。原來頁碼留在頁底，並另存一份附註清單。")
+        restore_pages_button = self.add_button(side_layout, "按原來頁碼放回", self.restore_callout_pages_pdf)
+        restore_pages_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        restore_pages_button.setToolTip("先載入完整原文件，再選對方交回的附註頁。按頁底原來頁碼換回，並拿掉這個標記。")
 
-        self.annotation_guide = QLabel("提示：左邊縮圖可換頁；點預覽放置文字框或附註。點選方塊後 Delete 刪除，Ctrl+C 複製、Ctrl+V 貼到其他位置，Ctrl+Z 或「復原」可還原。加入後換頁會把上一頁標註留在清單。全部改完再另存，或用「另存有修改的頁」只抽出有註解的頁。")
+        self.annotation_guide = QLabel(
+            "提示：先點右側「附註框」，箭咀會跟著滑鼠走，點下去才固定。放好後選取會取消。要連續加，勾選「連續附註」，或再點一次「附註框」。未打字會留空。"
+            "上方可切換螢光、底線、刪除線、矩形、箭頭和白底遮擋，這些會跟裁切、橡皮擦、文字編輯留在同一頁。"
+            "點已放下的附註可再改文字、移動或拉箭咀，Delete 刪除。Ctrl+C／V 複製貼上，Ctrl+Z 還原。"
+            "「另存有附註的頁」把原來頁碼留在頁底。改好後用「按原來頁碼放回」。"
+        )
         self.annotation_guide.setObjectName("muted")
         self.annotation_guide.setWordWrap(True)
         side_layout.addWidget(self.annotation_guide)
@@ -2968,6 +3038,8 @@ class VictorPdfToolsQt(QMainWindow):
         except ValueError:
             pdf_x, pdf_y = 72.0, 720.0
         shape = self.annotation_shape()
+        if self._annotation_placed and self._annotation_live_shape:
+            shape = self._annotation_live_shape
         if shape in CALLOUT_KINDS:
             pointer_x, pointer_y = pdf_x, pdf_y
             if self.annotation_box_locked and self.annotation_box_pdf is not None:
@@ -3149,8 +3221,19 @@ class VictorPdfToolsQt(QMainWindow):
     def annotation_shape(self) -> str:
         item = self.annotation_shape_list.currentItem()
         if item is None:
-            return "box"
+            return self._annotation_shape_hold or "box"
         return str(item.data(Qt.UserRole) or "box")
+
+    def _clear_callout_shape_selection(self) -> None:
+        """Drop the right-hand highlight after one callout is placed."""
+        if self.annotation_shape() not in CALLOUT_KINDS:
+            return
+        self._annotation_shape_hold = self.annotation_shape()
+        self._annotation_place_armed = False
+        self.annotation_shape_list.blockSignals(True)
+        self.annotation_shape_list.clearSelection()
+        self.annotation_shape_list.setCurrentRow(-1)
+        self.annotation_shape_list.blockSignals(False)
 
     def set_annotation_shape(self, shape: str) -> None:
         for row in range(self.annotation_shape_list.count()):
@@ -3159,24 +3242,60 @@ class VictorPdfToolsQt(QMainWindow):
                 self.annotation_shape_list.setCurrentRow(row)
                 return
 
+    def _on_annotation_shape_pressed(self, item: QListWidgetItem) -> None:
+        current = self.annotation_shape_list.currentItem()
+        self._annotation_shape_press_was_current = item is current
+
+    def _on_annotation_shape_clicked(self, item: QListWidgetItem) -> None:
+        if not self._annotation_shape_press_was_current:
+            return
+        shape = str(item.data(Qt.UserRole) or "")
+        if shape not in CALLOUT_KINDS:
+            return
+        self._annotation_place_armed = True
+        self.set_status("已選附註框。箭咀會跟著滑鼠走，點下去才固定在你點的位置。")
+
+    def prepare_another_annotation(self) -> None:
+        self.annotation_canvas_tool = "text"
+        text_button = self.annotation_canvas_tool_group.button(0)
+        if text_button is not None and not text_button.isChecked():
+            text_button.blockSignals(True)
+            text_button.setChecked(True)
+            text_button.blockSignals(False)
+        if self.annotation_shape() not in CALLOUT_KINDS:
+            self.set_status("先在右側選「附註框」，再點頁面放置。")
+            return
+        self._annotation_place_armed = True
+        self.set_status("已再選附註。點頁面空白處放下一個；放好後要再加，請再點一次「附註框」。")
+
     def on_annotation_shape_changed(self) -> None:
+        kept_previous = False
+        if (
+            not getattr(self, "_restoring_annotation", False)
+            and self._annotation_placed
+            and self._annotation_live_shape
+            and self.annotation_shape() != self._annotation_live_shape
+        ):
+            kept_previous = self._commit_live_annotation(allow_placeholder=True)
         is_plain = self.annotation_shape() == "box"
         self.annotation_cover_checkbox.setEnabled(is_plain)
         if self.annotation_shape() == "comment":
             self.annotation_cover_checkbox.setChecked(False)
             self.annotation_xy_label.setText("插入點（箭咀尖端）")
             self.annotation_guide.setText(
-                "提示：選附註框後點預覽，方框會立刻出現。再輸入文字。"
-                "拖下方橫線可左右伸長箭咀，拖藍色十字準星改插入點，拖框身可移動文字框。"
-                "Ctrl+C／V 可複製貼上到其他位置，Ctrl+Z 還原。"
+                "提示：先點「附註框」，箭咀會跟著滑鼠走，點下去才固定在你點的位置。放好後右側選取會取消。"
+                "要第二個，再點一次「附註框」，或勾選「連續附註」。未打字的附註會留空。"
+                "點已放下的附註可再改。拖下方橫線可左右伸長箭咀，拖藍色十字準星改插入點，拖框身可移動文字框。"
+                "上方的螢光、白底遮擋和裁切、橡皮擦、文字編輯共用這一頁的修改。"
+                "Ctrl+C／V 可複製貼上，Ctrl+Z 還原。"
             )
         elif self.annotation_shape() in CALLOUT_KINDS:
             self.annotation_cover_checkbox.setChecked(False)
             self.annotation_xy_label.setText("插入點（箭咀尖端）")
             self.annotation_guide.setText(
-                "提示：點預覽放置新標註。加入或換頁後，這一頁會是空白畫布，請再點一次放置。"
-                "拖藍色十字準星（或點頁上其他文字）可單獨移動箭咀插入點，文字框不會跟著走。"
-                "拖框身可改對話框位置，拖小方塊可拉大／拉小。Ctrl+C／V 複製貼上，Ctrl+Z 還原。"
+                "提示：點一次頁面放下這個標註。要再加一個，請再點一次外框，然後點頁面。點已放下的附註可再改文字和位置。拖藍色十字準星只移動目前這一個的箭咀，文字框不會跟著走。"
+                "拖框身可改位置，拖小方塊可拉大／拉小。上方可改用螢光或白底遮擋，和其他頁面修改留在同一頁。"
+                "Ctrl+C／V 複製貼上，Ctrl+Z 還原。"
             )
         elif is_plain:
             self.annotation_xy_label.setText("X / Y 位置")
@@ -3189,19 +3308,147 @@ class VictorPdfToolsQt(QMainWindow):
             self.annotation_guide.setText(
                 "提示：此外框會包住上方輸入的文字。點預覽放置文字框左下角。"
             )
+        if self.annotation_shape_list.currentItem() is not None:
+            self._annotation_shape_hold = None
+        if self.annotation_shape() in CALLOUT_KINDS and not getattr(self, "_restoring_annotation", False):
+            self._annotation_place_armed = True
         if self.annotation_shape() not in CALLOUT_KINDS:
             self.annotation_box_locked = False
             self.annotation_box_pdf = None
         if (
             self.annotation_shape() == "comment"
-            and self.annotation_preview_image is not None
-            and not self._annotation_placed
             and not getattr(self, "_restoring_annotation", False)
         ):
-            image_width, image_height = self.annotation_preview_image.size
-            self.set_annotation_position_from_click(QPoint(max(image_width // 3, 48), max(image_height // 2, 48)))
-            return
+            if kept_previous:
+                self.set_status("上一個標註保持原狀。請在頁面上點一下，放下新的附註框。")
+            else:
+                self.set_status("已選附註框。箭咀會跟著滑鼠走，點下去才固定在你點的位置。")
+        elif kept_previous and not getattr(self, "_restoring_annotation", False):
+            self.set_status("上一個標註保持原狀。請在頁面上點一下，放下新的這一個。")
         self.fit_annotation_box_to_text()
+
+    def _annotation_repeat_enabled(self) -> bool:
+        checkbox = getattr(self, "annotation_repeat_checkbox", None)
+        return checkbox is not None and checkbox.isChecked()
+
+    def _on_annotation_repeat_toggled(self, checked: bool) -> None:
+        if checked:
+            shape = self.annotation_shape()
+            if shape not in CALLOUT_KINDS:
+                self.set_status("先在右側選「附註框」，再開連續附註。")
+                return
+            if self.annotation_shape_list.currentItem() is None:
+                self.set_annotation_shape(shape)
+            else:
+                self._annotation_place_armed = True
+            self.set_status("已開啟連續附註。每點一次頁面就加一個，箭咀在你點的位置。")
+            return
+        if self._annotation_placed and self.annotation_shape() in CALLOUT_KINDS:
+            self._clear_callout_shape_selection()
+            self._set_annotation_ghost(None)
+            self.set_status("已關閉連續附註。右側選取已取消，要再加請再點一次「附註框」。")
+
+    def _annotation_ghost_active(self) -> bool:
+        return (
+            self.annotation_canvas_tool == "text"
+            and self.annotation_shape() in CALLOUT_KINDS
+            and self._annotation_place_armed
+            and self.annotation_preview_image is not None
+            and self.annotation_page_size[0] > 0
+        )
+
+    def _set_annotation_ghost(self, point: QPoint | None) -> None:
+        label = self.annotation_preview_label
+        current = label.ghost_point
+        if point is None and current is None:
+            return
+        if point is not None and current is not None and point == current:
+            return
+        label.ghost_point = None if point is None else QPoint(point)
+        label.update()
+
+    def preview_annotation_ghost(self, point: QPoint) -> None:
+        if not self._annotation_ghost_active():
+            self._set_annotation_ghost(None)
+            return
+        label = self.annotation_preview_label
+        over_live_box = label.handles_enabled and (
+            label._handle_at(point) is not None
+            or label._hit_pointer(point)
+            or label._hit_elbow(point)
+            or label._box_contains(point)
+        )
+        if over_live_box:
+            self._set_annotation_ghost(None)
+            return
+        self._set_annotation_ghost(point)
+
+    def paint_annotation_ghost(self, painter: QPainter, point: QPoint) -> None:
+        if not self._annotation_ghost_active() or self.annotation_preview_image is None:
+            return
+        try:
+            rect_width = float(self.annotation_width_input.text())
+            rect_height = float(self.annotation_height_input.text())
+        except ValueError:
+            rect_width, rect_height = 220.0, 32.0
+        pointer_x, pointer_y = self._annotation_image_to_pdf(point)
+        shape = self.annotation_shape()
+        if shape == "comment":
+            box_x, box_y = comment_box_from_pointer(pointer_x, pointer_y, rect_width, rect_height)
+        else:
+            box_x, box_y = callout_box_from_pointer(pointer_x, pointer_y, rect_width, rect_height)
+        page_width, page_height = self.annotation_page_size
+        image_width, image_height = self.annotation_preview_image.size
+
+        def to_image(x: float, y: float) -> QPoint:
+            return QPoint(
+                int(round(x / page_width * image_width)),
+                int(round((page_height - y) / page_height * image_height)),
+            )
+
+        painter.save()
+        painter.setOpacity(0.45)
+        painter.setPen(QPen(QColor("#2b6a9e"), 2))
+        painter.setBrush(QColor(232, 243, 251, 170))
+        top_left = to_image(box_x, box_y + rect_height)
+        bottom_right = to_image(box_x + rect_width, box_y)
+        painter.drawRect(QRect(top_left, bottom_right).normalized())
+        if shape == "comment":
+            path = comment_polyline(
+                box_x,
+                box_y,
+                box_x + rect_width,
+                box_y + rect_height,
+                pointer_x,
+                pointer_y,
+            )
+            points = [to_image(x, y) for x, y in path]
+            for start, end in zip(points, points[1:]):
+                painter.drawLine(start, end)
+            if len(path) >= 2:
+                painter.setBrush(QColor("#2b6a9e"))
+                painter.drawPolygon(QPolygon([to_image(x, y) for x, y in _polyline_arrowhead(path[-1], path[-2])]))
+        else:
+            painter.drawLine(to_image(box_x + rect_width / 2.0, box_y), to_image(pointer_x, pointer_y))
+        tip = to_image(pointer_x, pointer_y)
+        painter.setPen(QPen(QColor("#128576"), 1))
+        painter.drawLine(tip.x() - 8, tip.y(), tip.x() + 8, tip.y())
+        painter.drawLine(tip.x(), tip.y() - 8, tip.x(), tip.y() + 8)
+        painter.restore()
+
+    def _finish_callout_place(self) -> None:
+        """Keep the callout tool armed only while 連續附註 is on."""
+        self._set_annotation_ghost(None)
+        if self._annotation_repeat_enabled() and self.annotation_shape() in CALLOUT_KINDS:
+            shape = self.annotation_shape()
+            self._annotation_place_armed = True
+            if self.annotation_shape_list.currentItem() is None:
+                self.annotation_shape_list.blockSignals(True)
+                self.set_annotation_shape(shape)
+                self.annotation_shape_list.blockSignals(False)
+                self._annotation_shape_hold = None
+            return
+        self._clear_callout_shape_selection()
 
     def _annotation_shape_icon(self, kind: str) -> QIcon:
         pixmap = QPixmap(88, 56)
@@ -3332,7 +3579,7 @@ class VictorPdfToolsQt(QMainWindow):
                     x1=style["pdf_x"],
                     y1=style["pdf_y"],
                     color_rgb=style["color_rgb"],
-                    contents=text or "註解",
+                    contents=text,
                     box_width=style["rect_width"],
                     box_height=style["rect_height"],
                     fill_rgb=style.get("fill_rgb"),
@@ -3380,15 +3627,6 @@ class VictorPdfToolsQt(QMainWindow):
                 if text_y > max_bottom:
                     break
                 draw.text((left + pad_x, text_y), line, fill=text_color, font=font)
-        elif shape in CALLOUT_KINDS:
-            preview_font_size = max(style["font_size"] * scale_y * 0.92, 8)
-            font = self.annotation_preview_font(preview_font_size, False, style["font_key"], "註解")
-            draw.text(
-                (left + ANNOTATION_BOX_PAD_X * scale_x, top + ANNOTATION_BOX_PAD_Y * scale_y),
-                "註解",
-                fill="#8a96a3",
-                font=font,
-            )
         return canvas.convert("RGB")
 
     # --- markup annotations (highlight / shapes / sticky notes) --------------
@@ -3536,9 +3774,9 @@ class VictorPdfToolsQt(QMainWindow):
         changed_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         guide = QLabel(
-            "提示：標註框／對話框／雲朵／附註請從要指出的位置拖到文字框；"
-            "便利貼用單擊放置。點選後 Ctrl+C 複製、Ctrl+V 貼到其他位置，Ctrl+Z 或「復原」可還原。"
-            "可跨頁加入多個標註，最後一次另存。"
+            "提示：螢光、底線和圖形會同時出現在「文字標註」那一頁，白底遮擋、裁切、橡皮擦、文字編輯也看得到同一頁的修改。"
+            "標註框請從要指出的位置拖到文字框；便利貼用單擊放置。"
+            "點選後 Ctrl+C 複製、Ctrl+V 貼上，Ctrl+Z 還原。可跨頁加入多個標註，最後一次另存。"
         )
         guide.setObjectName("muted")
         guide.setWordWrap(True)
@@ -3610,24 +3848,27 @@ class VictorPdfToolsQt(QMainWindow):
         except Exception as exc:
             self.show_error(exc)
 
-    def update_markup_preview_display(self) -> None:
-        if self.markup_preview_image is None:
-            self.markup_preview_label.clear()
-            return
-        page_width, page_height = self.markup_page_size
-        canvas = self.markup_preview_image.convert("RGBA")
+    def _draw_markups_on_image(
+        self,
+        image: Image.Image,
+        page_size: tuple[float, float],
+        page_index: int,
+    ) -> Image.Image:
+        page_width, page_height = page_size
+        if page_width <= 0 or page_height <= 0 or not self.markup_items:
+            return image.convert("RGB")
+        canvas = image.convert("RGBA")
         overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         image_width, image_height = canvas.size
-        scale_x = image_width / page_width if page_width else 1.0
-        scale_y = image_height / page_height if page_height else 1.0
-        current_page = self.current_markup_page_index()
+        scale_x = image_width / page_width
+        scale_y = image_height / page_height
 
         def to_image(x: float, y: float) -> tuple[float, float]:
             return (x * scale_x, image_height - y * scale_y)
 
-        for page_index, markup in self.markup_items:
-            if page_index != current_page:
+        for item_page, markup in self.markup_items:
+            if item_page != page_index:
                 continue
             red, green, blue = (int(max(0.0, min(c, 1.0)) * 255) for c in markup.color_rgb)
             ix0, iy0 = to_image(markup.x0, markup.y0)
@@ -3653,10 +3894,52 @@ class VictorPdfToolsQt(QMainWindow):
                 draw.text((ix0 + 4, iy0 - 15), "N", fill=(20, 20, 20, 255))
             elif markup.kind in CALLOUT_KINDS:
                 paint_callout_markup(draw, markup, to_image)
+        return Image.alpha_composite(canvas, overlay).convert("RGB")
 
-        merged = Image.alpha_composite(canvas, overlay).convert("RGB")
-        pixmap = QPixmap.fromImage(ImageQt(merged))
-        self.markup_preview_label.set_preview_pixmap(pixmap)
+    def _composite_pending_page_edits(
+        self,
+        image: Image.Image,
+        page_size: tuple[float, float],
+        page_index: int,
+        *,
+        include_live_annotation: bool,
+    ) -> Image.Image:
+        image = self.paint_erase_marks_on_image(image.convert("RGB"), page_size, page_index)
+        image = self._draw_markups_on_image(image, page_size, page_index)
+        editing = self._annotation_editing_index if include_live_annotation and self._annotation_placed else None
+        for index, item in enumerate(self.annotation_items):
+            if int(item.get("page_index", 0)) != page_index:
+                continue
+            if index == editing:
+                continue
+            image = self.draw_annotation_overlay_on_image(image, item, page_size)
+        if include_live_annotation and self._annotation_placed and self._annotation_page_index() == page_index:
+            image = self.draw_annotation_overlay_on_image(image, self.annotation_style_values(), page_size)
+        return image
+
+    def _refresh_companion_previews(self) -> None:
+        if getattr(self, "markup_preview_image", None) is not None:
+            self.update_markup_preview_display()
+        if getattr(self, "erase_preview_image", None) is not None:
+            self.update_erase_preview_display()
+        if getattr(self, "crop_preview_image", None) is not None:
+            self.update_crop_preview_display()
+        if getattr(self, "text_edit_preview_image", None) is not None and self.text_edit_pdf_path is not None:
+            selected = self.current_text_edit_block() if hasattr(self, "text_edit_block_list") else None
+            self.update_text_edit_preview(selected)
+
+    def update_markup_preview_display(self) -> None:
+        if self.markup_preview_image is None:
+            self.markup_preview_label.clear()
+            return
+        merged = self._composite_pending_page_edits(
+            self.markup_preview_image,
+            self.markup_page_size,
+            self.current_markup_page_index(),
+            include_live_annotation=True,
+        )
+        self._set_advanced_thumb_icon(self.current_markup_page_index(), merged)
+        self.markup_preview_label.set_preview_pixmap(QPixmap.fromImage(ImageQt(merged)))
 
     def _draw_arrow_head(self, draw, x0: float, y0: float, x1: float, y1: float, color) -> None:
         import math
@@ -3800,6 +4083,8 @@ class VictorPdfToolsQt(QMainWindow):
             self.markup_note_input.clear()
         self.refresh_markup_list()
         self.update_markup_preview_display()
+        if self.annotation_preview_image is not None:
+            self.update_annotation_preview_display()
         self.set_status(f"已加入標註：{self._markup_label(markup)}")
 
     def add_markup_from_point(self, point: QPoint) -> None:
@@ -3847,6 +4132,8 @@ class VictorPdfToolsQt(QMainWindow):
         self.markup_note_input.clear()
         self.refresh_markup_list()
         self.update_markup_preview_display()
+        if self.annotation_preview_image is not None:
+            self.update_annotation_preview_display()
         self.set_status(f"已加入標註：{self._markup_label(markup)}")
 
     def _markup_label(self, markup: MarkupAnnotation) -> str:
@@ -3956,8 +4243,17 @@ class VictorPdfToolsQt(QMainWindow):
         target_path = Path(target)
         markups = list(self.markup_items)
         applied = {"value": 0}
+        include_page_edits = bool(self.pending_annotation_overlays() or self.erase_marks)
 
         def job() -> None:
+            if include_page_edits:
+                self._write_shared_page_edits(
+                    self.markup_pdf_path,
+                    target_path,
+                    self.markup_password_input.text(),
+                )
+                applied["value"] = len(markups)
+                return
             applied["value"] = apply_markup_annotations(
                 self.markup_pdf_path,
                 target_path,
@@ -4492,7 +4788,15 @@ class VictorPdfToolsQt(QMainWindow):
             self.crop_preview_label.clear()
             return
         page_width, page_height = self.crop_page_size
-        canvas = self.crop_preview_image.convert("RGBA")
+        page_index = int(self.crop_page_input.text() or "1") - 1
+        base = self._composite_pending_page_edits(
+            self.crop_preview_image.convert("RGB"),
+            self.crop_page_size,
+            page_index,
+            include_live_annotation=True,
+        )
+        self._set_advanced_thumb_icon(page_index, base.convert("RGB"))
+        canvas = base.convert("RGBA")
         image_width, image_height = canvas.size
         if self.crop_rect is not None and page_width > 0 and page_height > 0:
             left, bottom, right, top = self.crop_rect
@@ -4940,6 +5244,8 @@ class VictorPdfToolsQt(QMainWindow):
         self._erase_live_points = []
         self.refresh_erase_list()
         self.update_erase_preview_display()
+        if self.annotation_preview_image is not None:
+            self.update_annotation_preview_display()
         self.set_status(f"已加入橡皮刷，共 {len(self.erase_marks)} 筆標記。")
 
     def add_erase_rect(self, start: QPoint, end: QPoint) -> None:
@@ -4968,6 +5274,8 @@ class VictorPdfToolsQt(QMainWindow):
         self._erase_undo_stack.append(("mark", self.current_erase_page_index()))
         self.refresh_erase_list()
         self.update_erase_preview_display()
+        if self.annotation_preview_image is not None:
+            self.update_annotation_preview_display()
         self.set_status(f"已加入長方形遮擋，共 {len(self.erase_marks)} 筆標記。")
 
     def erase_text_color_rgb(self) -> tuple[float, float, float]:
@@ -5431,6 +5739,13 @@ class VictorPdfToolsQt(QMainWindow):
             if selected is item and self.erase_preview_label.tool == "text":
                 draw_item["text"] = ""
             canvas = self.draw_annotation_overlay_on_image(canvas.convert("RGB"), draw_item, self.erase_page_size)
+        canvas = self._draw_markups_on_image(canvas.convert("RGB"), self.erase_page_size, page_index)
+        if self._annotation_placed and self._annotation_page_index() == page_index:
+            canvas = self.draw_annotation_overlay_on_image(
+                canvas.convert("RGB"),
+                self.annotation_style_values(),
+                self.erase_page_size,
+            )
         self.erase_preview_label.set_preview_pixmap(QPixmap.fromImage(ImageQt(canvas.convert("RGB"))))
         if selected is not None and self.erase_preview_label.tool == "text":
             box = self.erase_item_image_rect(selected)
@@ -6225,6 +6540,12 @@ class VictorPdfToolsQt(QMainWindow):
         page = reader.pages[int(self.text_edit_page_input.text() or "1") - 1]
         page_width = float(page.mediabox.width)
         page_height = float(page.mediabox.height)
+        image = self._composite_pending_page_edits(
+            image,
+            (page_width, page_height),
+            int(self.text_edit_page_input.text() or "1") - 1,
+            include_live_annotation=True,
+        )
         draw = ImageDraw.Draw(image)
         scale_x = image.width / page_width
         scale_y = image.height / page_height
@@ -7547,8 +7868,14 @@ class VictorPdfToolsQt(QMainWindow):
     def _on_advanced_subtab_changed(self, _index: int) -> None:
         if self.annotation_preview_image is not None:
             self.update_annotation_preview_display()
+        if self.markup_preview_image is not None:
+            self.update_markup_preview_display()
         if self.erase_preview_image is not None:
             self.update_erase_preview_display()
+        if self.crop_preview_image is not None:
+            self.update_crop_preview_display()
+        if self.text_edit_preview_image is not None and self.text_edit_pdf_path is not None:
+            self.update_text_edit_preview(self.current_text_edit_block() if hasattr(self, "text_edit_block_list") else None)
         if self.extract_images_pdf_path is not None and self.advanced_tabs.currentWidget() is getattr(self, "_extract_images_tab", None):
             self.render_extract_images_preview()
         if self.document_info_pdf_path is not None and self.advanced_tabs.currentWidget() is getattr(self, "_document_info_tab", None):
@@ -7606,6 +7933,17 @@ class VictorPdfToolsQt(QMainWindow):
 
     def _refresh_advanced_thumbs_for_width(self) -> None:
         self.rebuild_advanced_thumbnails(keep_page=True)
+
+    def _set_advanced_thumb_icon(self, page_index: int, image: Image.Image) -> None:
+        if not hasattr(self, "advanced_page_list"):
+            return
+        item = self.advanced_page_list.item(page_index)
+        if item is None:
+            return
+        icon_width, icon_height = self._advanced_thumb_target_size()
+        thumb = image.copy()
+        thumb.thumbnail((icon_width, icon_height), Image.Resampling.BILINEAR)
+        item.setIcon(QIcon(QPixmap.fromImage(ImageQt(thumb))))
 
     def rebuild_advanced_thumbnails(self, keep_page: bool = False) -> None:
         if not hasattr(self, "advanced_page_list"):
@@ -7665,6 +8003,12 @@ class VictorPdfToolsQt(QMainWindow):
                     )
                     image = page.render(scale=scale).to_pil().convert("RGB")
                     page.close()
+                    image = self._composite_pending_page_edits(
+                        image,
+                        (width, height),
+                        index,
+                        include_live_annotation=True,
+                    )
                     image.thumbnail(max_size, Image.Resampling.BILINEAR)
                     item.setIcon(QIcon(QPixmap.fromImage(ImageQt(image))))
                 except Exception:
@@ -7696,6 +8040,7 @@ class VictorPdfToolsQt(QMainWindow):
         self.annotation_page_count = len(reader.pages)
         self.annotation_items = []
         self._annotation_placed = False
+        self._annotation_editing_index = None
         self._annotation_manual_size = False
         self._annotation_resize_snapshot = None
         self._annotation_undo_stack = []
@@ -7704,13 +8049,6 @@ class VictorPdfToolsQt(QMainWindow):
         self.annotation_page_validator.setRange(1, max(self.annotation_page_count, 1))
         self.annotation_page_input.setText("1")
         self.render_annotation_preview()
-        if (
-            self.annotation_shape() == "comment"
-            and self.annotation_preview_image is not None
-            and not self._annotation_placed
-        ):
-            image_width, image_height = self.annotation_preview_image.size
-            self.set_annotation_position_from_click(QPoint(max(image_width // 3, 48), max(image_height // 2, 48)))
         if not self._broadcasting_advanced_pdf:
             self.rebuild_advanced_thumbnails()
         self.set_status(f"已載入 {path.name}，共 {self.annotation_page_count} 頁。")
@@ -7739,6 +8077,7 @@ class VictorPdfToolsQt(QMainWindow):
             self.show_error(exc)
 
     def update_annotation_preview_display(self) -> None:
+        self._sync_editing_annotation_item()
         if self.annotation_preview_image is None:
             self.annotation_preview_label.clear()
             self.annotation_preview_label.box_rect = QRect()
@@ -7747,22 +8086,23 @@ class VictorPdfToolsQt(QMainWindow):
             self.annotation_preview_label.pointer_enabled = False
             self.annotation_preview_label.elbow_enabled = False
             return
-        page_index = int(self.annotation_page_input.text() or "1") - 1
-        preview_image = self.annotation_preview_image.copy()
-        preview_image = self.paint_erase_marks_on_image(preview_image, self.annotation_page_size, page_index)
-        for item in self.annotation_items:
-            if item.get("page_index") == page_index:
-                preview_image = self.draw_annotation_overlay_on_image(preview_image, item)
+        page_index = self._annotation_page_index()
         style = self.annotation_style_values()
         live_overlay = bool(self._annotation_placed)
-        if live_overlay:
-            preview_image = self.draw_annotation_overlay_on_image(preview_image, style)
+        preview_image = self._composite_pending_page_edits(
+            self.annotation_preview_image.copy(),
+            self.annotation_page_size,
+            page_index,
+            include_live_annotation=live_overlay,
+        )
+        self._set_advanced_thumb_icon(page_index, preview_image)
         pixmap = QPixmap.fromImage(ImageQt(preview_image))
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing)
         page_width, page_height = self.annotation_page_size
         image_width, image_height = preview_image.size
-        if live_overlay and page_width > 0 and page_height > 0:
+        editing_text = self.annotation_canvas_tool == "text"
+        if live_overlay and editing_text and page_width > 0 and page_height > 0:
             if style["shape"] in CALLOUT_KINDS:
                 mark_x, mark_y = style["pointer_x"], style["pointer_y"]
             else:
@@ -7834,6 +8174,7 @@ class VictorPdfToolsQt(QMainWindow):
 
     def _reset_live_annotation_placement(self) -> None:
         self._annotation_placed = False
+        self._annotation_live_shape = None
         self.annotation_box_locked = False
         self.annotation_box_pdf = None
         self._annotation_manual_size = False
@@ -7970,7 +8311,13 @@ class VictorPdfToolsQt(QMainWindow):
             "box_pdf": self.annotation_box_pdf,
             "box_locked": self.annotation_box_locked,
             "manual_size": self._annotation_manual_size,
-            "shape": self.annotation_shape() if hasattr(self, "annotation_shape_list") else "box",
+            "live_shape": self._annotation_live_shape,
+            "editing_index": self._annotation_editing_index,
+            "shape": (
+                self._annotation_live_shape
+                if self._annotation_placed and self._annotation_live_shape
+                else (self.annotation_shape() if hasattr(self, "annotation_shape_list") else "box")
+            ),
             "cover": self.annotation_cover_checkbox.isChecked() if hasattr(self, "annotation_cover_checkbox") else True,
             "font_key": self.annotation_font_combo.currentData() if hasattr(self, "annotation_font_combo") else "cjk",
             "font_size": self.annotation_font_size_combo.currentText() if hasattr(self, "annotation_font_size_combo") else "12",
@@ -7992,6 +8339,10 @@ class VictorPdfToolsQt(QMainWindow):
         try:
             self.annotation_items = [dict(item) for item in snap.get("items", [])]
             self._annotation_placed = bool(snap.get("placed"))
+            live_shape = snap.get("live_shape") or (snap.get("shape") if snap.get("placed") else None)
+            self._annotation_live_shape = str(live_shape) if live_shape else None
+            editing_index = snap.get("editing_index")
+            self._annotation_editing_index = int(editing_index) if editing_index is not None else None
             self.annotation_box_pdf = snap.get("box_pdf")
             self.annotation_box_locked = bool(snap.get("box_locked"))
             self._annotation_manual_size = bool(snap.get("manual_size"))
@@ -8091,6 +8442,7 @@ class VictorPdfToolsQt(QMainWindow):
                 self.annotation_box_pdf = None
                 self.annotation_box_locked = False
             self._annotation_placed = True
+            self._annotation_live_shape = shape
             self._annotation_manual_size = True
             self.update_annotation_preview_display()
         finally:
@@ -8108,9 +8460,12 @@ class VictorPdfToolsQt(QMainWindow):
                 style = dict(self.annotation_style_values())
                 style["page_index"] = int(self.annotation_page_input.text() or "1") - 1
                 current = style
-        if current is not None and str(current.get("text") or "").strip():
+        if self._annotation_editing_index is not None and self._annotation_placed:
+            self._sync_editing_annotation_item()
+        elif current is not None and str(current.get("text") or "").strip():
             self.annotation_items.append(current)
             self.refresh_annotation_item_list()
+        self._annotation_editing_index = None
         self._apply_annotation_item(self._annotation_clipboard, offset=True)
         self.set_status("已貼上標註。可再調整位置或文字。")
 
@@ -8128,45 +8483,224 @@ class VictorPdfToolsQt(QMainWindow):
                 return index
         return None
 
+    def _on_annotation_canvas_tool_changed(self, button_id: int) -> None:
+        button = self.annotation_canvas_tool_group.button(button_id)
+        self.annotation_canvas_tool = str(button.property("canvas_tool") or "text") if button is not None else "text"
+        self.update_annotation_preview_display()
+        if self.annotation_canvas_tool == "text":
+            if self.annotation_shape() in CALLOUT_KINDS:
+                self._annotation_place_armed = True
+            self.set_status("文字／附註：點頁面放一個。附註放好後，要再加請再點一次「附註框」。")
+        elif self.annotation_canvas_tool == "cover":
+            self.set_status("白底遮擋：在這一頁拖一個範圍蓋住原文。裁切、橡皮擦和文字編輯會看到同一批修改。")
+        else:
+            names = {
+                "highlight": "螢光",
+                "underline": "底線",
+                "strikeout": "刪除線",
+                "rect": "矩形",
+                "arrow": "箭頭",
+            }
+            label = names.get(self.annotation_canvas_tool, "標註")
+            self.set_status(f"已切換{label}。在預覽上拖曳即可，和文字附註留在同一頁。")
+
+    def _store_live_annotation(self, item: dict) -> None:
+        index = self._annotation_editing_index
+        if index is not None and 0 <= index < len(self.annotation_items):
+            self.annotation_items[index] = dict(item)
+            self._annotation_editing_index = None
+            return
+        self.annotation_items.append(dict(item))
+
+    def _sync_editing_annotation_item(self) -> None:
+        index = self._annotation_editing_index
+        if index is None or not self._annotation_placed or self._restoring_annotation:
+            return
+        if not (0 <= index < len(self.annotation_items)):
+            self._annotation_editing_index = None
+            return
+        item = self.collect_current_annotation_item(allow_empty_callout=True)
+        if item is None:
+            return
+        self.annotation_items[index] = item
+        if not hasattr(self, "annotation_item_list") or index >= self.annotation_item_list.count():
+            return
+        preview = str(item.get("text") or "").replace("\n", " ").strip() or "（空白）"
+        if len(preview) > 16:
+            preview = f"{preview[:16]}…"
+        label = f"第 {int(item.get('page_index', 0)) + 1} 頁 · {preview}"
+        row = self.annotation_item_list.item(index)
+        if row is not None and row.text() != label:
+            row.setText(label)
+
+    def _annotation_items_including_live(self, *, allow_empty_callout: bool = False) -> list[dict]:
+        items = [dict(item) for item in self.annotation_items]
+        current = self.collect_current_annotation_item(allow_empty_callout=allow_empty_callout)
+        if current is None or not (self._annotation_placed or not items):
+            return items
+        index = self._annotation_editing_index
+        if index is not None and 0 <= index < len(items):
+            items[index] = current
+            return items
+        items.append(current)
+        return items
+
+    def _begin_editing_annotation(self, hit: int) -> None:
+        if self._annotation_editing_index is not None and self._annotation_placed:
+            self._sync_editing_annotation_item()
+            self._reset_live_annotation_placement()
+        elif self._annotation_placed:
+            self._commit_live_annotation(allow_placeholder=True)
+        if not (0 <= hit < len(self.annotation_items)):
+            return
+        self._annotation_editing_index = hit
+        self._apply_annotation_item(self.annotation_items[hit])
+        self._annotation_place_armed = False
+        self._clear_callout_shape_selection()
+        if hasattr(self, "annotation_item_list"):
+            self.annotation_item_list.setCurrentRow(hit)
+        arm_box_delete(self.annotation_preview_label)
+        self.set_status("已選取這個附註。可改文字、拖框或拖箭咀，按 Delete 刪除。")
+
+    def _commit_live_annotation(self, *, allow_placeholder: bool = False) -> bool:
+        if not self._annotation_placed:
+            return False
+        item = self.collect_current_annotation_item(allow_empty_callout=allow_placeholder)
+        if item is None:
+            return False
+        if not str(item.get("text") or "").strip() and not (
+            allow_placeholder and item.get("shape") in CALLOUT_KINDS
+        ):
+            return False
+        self._push_annotation_undo()
+        self._store_live_annotation(item)
+        self._reset_live_annotation_placement()
+        self._clear_annotation_draft_text()
+        self.refresh_annotation_item_list()
+        return True
+
+    def _annotation_page_index(self) -> int:
+        try:
+            return int(self.annotation_page_input.text() or "1") - 1
+        except ValueError:
+            return 0
+
+    def _add_canvas_markup_or_cover(self, start: QPoint, end: QPoint) -> None:
+        if self.annotation_preview_image is None:
+            self.set_status("請先載入 PDF。")
+            return
+        tool = self.annotation_canvas_tool
+        x0, y0 = self._annotation_image_to_pdf(start)
+        x1, y1 = self._annotation_image_to_pdf(end)
+        if abs(x1 - x0) < 4 and abs(y1 - y0) < 4:
+            self.set_status("請在頁面上拖出一個範圍。")
+            return
+        page_index = self._annotation_page_index()
+        if tool == "cover":
+            self.erase_marks.append(
+                EraseMark(
+                    page_index=page_index,
+                    kind="rect",
+                    color_rgb=(1.0, 1.0, 1.0),
+                    points=((x0, y0), (x1, y1)),
+                    radius=12.0,
+                )
+            )
+            self._erase_undo_stack.append(("mark", page_index))
+            if hasattr(self, "erase_list"):
+                self.refresh_erase_list()
+            self.update_annotation_preview_display()
+            self._refresh_companion_previews()
+            self.set_status(f"已在這一頁加上白底遮擋，共 {len(self.erase_marks)} 筆。裁切和橡皮擦會看到同一批修改。")
+            return
+        markup = MarkupAnnotation(
+            kind=tool,
+            x0=x0,
+            y0=y0,
+            x1=x1,
+            y1=y1,
+            color_rgb=self.markup_color_rgb,
+        )
+        self._push_markup_undo()
+        self.markup_items.append((page_index, markup))
+        if hasattr(self, "markup_list"):
+            self.refresh_markup_list()
+        self.update_annotation_preview_display()
+        self._refresh_companion_previews()
+        self.set_status(f"已在這一頁加上{self._markup_label(markup)}，共 {len(self.markup_items)} 筆。")
+
     def set_annotation_position_from_click(self, point: QPoint) -> None:
         page_width, page_height = self.annotation_page_size
         if self.annotation_preview_image is None or page_width <= 0 or page_height <= 0:
             return
+        if self.annotation_canvas_tool != "text":
+            return
         hit = self._annotation_queued_item_at_point(point)
         if hit is not None:
-            self.annotation_item_list.setCurrentRow(hit)
-            arm_box_delete(self.annotation_preview_label)
-            self.set_status("已選取標註，按 Delete 刪除。")
+            self._begin_editing_annotation(hit)
             return
-        self._push_annotation_undo()
+        if (
+            self._annotation_placed
+            and self.annotation_shape() in CALLOUT_KINDS
+            and not self._annotation_place_armed
+        ):
+            self._clear_callout_shape_selection()
+            self.set_status("這個附註已放下，右側附註框選取已取消。要第二個再點一次「附註框」。")
+            return
+        committed = False
+        if self._annotation_placed and self.annotation_shape() in CALLOUT_KINDS and self._annotation_place_armed:
+            committed = self._commit_live_annotation(allow_placeholder=True)
+        elif self._annotation_placed and self.annotation_text_input.toPlainText().strip():
+            committed = self._commit_live_annotation(allow_placeholder=False)
+        if not committed:
+            self._push_annotation_undo()
         image_width, image_height = self.annotation_preview_image.size
         image_x = min(max(point.x(), 0), image_width)
         image_y = min(max(point.y(), 0), image_height)
         pdf_x = image_x / image_width * page_width
         pdf_y = page_height - (image_y / image_height * page_height)
-        already_placed = self._annotation_placed and self.annotation_shape() in CALLOUT_KINDS
-        box_was_locked = self.annotation_box_locked and self.annotation_box_pdf is not None
         self.annotation_x_input.setText(f"{pdf_x:.1f}")
         self.annotation_y_input.setText(f"{pdf_y:.1f}")
         self._annotation_placed = True
-        if already_placed and box_was_locked:
-            self.update_annotation_preview_display()
-            self.set_status(f"已移動插入點（箭咀）：X {pdf_x:.1f}, Y {pdf_y:.1f}")
-            return
+        self._annotation_live_shape = self.annotation_shape()
         if self.annotation_shape() in CALLOUT_KINDS:
             self.annotation_box_locked = False
             self.annotation_box_pdf = None
             self._annotation_manual_size = False
             self.fit_annotation_box_to_text()
             self._lock_annotation_box_at_current()
+            repeating = self._annotation_repeat_enabled()
+            self._finish_callout_place()
             self.update_annotation_preview_display()
-            self.set_status(f"已設定插入點（箭咀）：X {pdf_x:.1f}, Y {pdf_y:.1f}。可拖橫線左右伸長，或拖十字準星改插入點。")
+            self._refresh_companion_previews()
+            if committed:
+                count = sum(
+                    1
+                    for item in self.annotation_items
+                    if int(item.get("page_index", 0)) == self._annotation_page_index()
+                ) + 1
+                if repeating:
+                    self.set_status(f"已再加一個附註，這一頁共 {count} 個。連續附註開著，再點頁面可加下一個。")
+                else:
+                    self.set_status(f"已再加一個附註，這一頁共 {count} 個。右側選取已取消，要繼續加請再點一次「附註框」。")
+            elif repeating:
+                self.set_status(
+                    f"已放下附註，插入點 X {pdf_x:.1f}, Y {pdf_y:.1f}。連續附註開著，再點頁面可加下一個。"
+                )
+            else:
+                self.set_status(
+                    f"已放下附註，插入點 X {pdf_x:.1f}, Y {pdf_y:.1f}。右側附註框選取已取消，要第二個再點一次「附註框」。"
+                )
             return
         self.annotation_box_locked = False
         self.annotation_box_pdf = None
         self._annotation_manual_size = False
         self.fit_annotation_box_to_text()
-        self.set_status(f"已設定文字位置：X {pdf_x:.1f}, Y {pdf_y:.1f}")
+        self._refresh_companion_previews()
+        if committed:
+            self.set_status("已再加一個文字框。點空白處可繼續加。")
+        else:
+            self.set_status(f"已設定文字位置：X {pdf_x:.1f}, Y {pdf_y:.1f}")
 
     def move_annotation_pointer(self, point: QPoint) -> None:
         if self.annotation_preview_image is None:
@@ -8200,12 +8734,20 @@ class VictorPdfToolsQt(QMainWindow):
         self.set_status("已左右伸長附註箭咀。可再拖橫線對準不同文字。")
 
     def set_annotation_from_drag(self, start: QPoint, end: QPoint) -> None:
+        if self.annotation_canvas_tool != "text":
+            self._add_canvas_markup_or_cover(start, end)
+            return
         if self.annotation_shape() not in CALLOUT_KINDS:
             self.set_annotation_position_from_click(end)
             return
-        if self._annotation_placed and self.annotation_box_locked:
-            self.move_annotation_pointer(end)
+        if (start - end).manhattanLength() <= 24:
+            self.set_annotation_position_from_click(start)
             return
+        if self._annotation_placed and not self._annotation_place_armed:
+            self.set_status("這個附註已放下。要再加一個，請再點一次「附註框」，然後點頁面。")
+            return
+        if self._annotation_placed and self.annotation_box_locked:
+            self._commit_live_annotation(allow_placeholder=True)
         page_width, page_height = self.annotation_page_size
         if self.annotation_preview_image is None or page_width <= 0 or page_height <= 0:
             return
@@ -8216,9 +8758,15 @@ class VictorPdfToolsQt(QMainWindow):
         self.annotation_box_pdf = box
         self.annotation_box_locked = True
         self._annotation_placed = True
+        self._annotation_live_shape = self.annotation_shape()
         self._annotation_manual_size = False
+        repeating = self._annotation_repeat_enabled()
+        self._finish_callout_place()
         self.fit_annotation_box_to_text()
-        self.set_status(f"已設定指引線：箭咀 ({pointer[0]:.1f}, {pointer[1]:.1f})")
+        if repeating:
+            self.set_status(f"已設定指引線：箭咀 ({pointer[0]:.1f}, {pointer[1]:.1f})。連續附註開著，再點頁面可加下一個。")
+        else:
+            self.set_status(f"已設定指引線：箭咀 ({pointer[0]:.1f}, {pointer[1]:.1f})。右側附註框選取已取消，要第二個再點一次。")
 
     def _annotation_image_to_pdf(self, point: QPoint) -> tuple[float, float]:
         page_width, page_height = self.annotation_page_size
@@ -8229,34 +8777,55 @@ class VictorPdfToolsQt(QMainWindow):
         pdf_y = page_height - (image_y / image_height * page_height)
         return (pdf_x, pdf_y)
 
+    def _write_shared_page_edits(self, source: Path, target: Path, password: str) -> None:
+        overlays = self.pending_annotation_overlays()
+        marks = list(self.erase_marks)
+        markups = list(self.markup_items)
+        remove_content = True
+        if hasattr(self, "erase_remove_content_checkbox"):
+            remove_content = self.erase_remove_content_checkbox.isChecked()
+        if not overlays and not marks and not markups:
+            raise ValueError("請先放置標註、螢光或白底遮擋。")
+        if (marks or overlays) and markups:
+            handle = tempfile.NamedTemporaryFile(suffix=".pdf", prefix="page_edits_", delete=False)
+            handle.close()
+            temp = Path(handle.name)
+            try:
+                apply_erase_then_text_overlays(source, temp, marks, overlays, password, remove_content)
+                apply_markup_annotations(temp, target, markups, "")
+            finally:
+                temp.unlink(missing_ok=True)
+            return
+        if marks or overlays:
+            apply_erase_then_text_overlays(source, target, marks, overlays, password, remove_content)
+            return
+        apply_markup_annotations(source, target, markups, password)
+
     def save_annotation_pdf(self) -> None:
         if self.annotation_pdf_path is None:
             self.set_status("請先載入 PDF。")
             return
-        items = list(self.annotation_items)
-        current = self.collect_current_annotation_item()
-        if current is not None and (self._annotation_placed or not items):
-            items.append(current)
-        items = [item for item in items if str(item.get("text") or "").strip()]
-        if not items:
-            self.set_status("請先放置或加入標註。可在多頁加入後一次另存。")
+        items = [
+            item
+            for item in self._annotation_items_including_live()
+            if str(item.get("text") or "").strip()
+        ]
+        marks = list(self.erase_marks)
+        markups = list(self.markup_items)
+        if not items and not marks and not markups:
+            self.set_status("請先放置標註、螢光或白底遮擋。可在多頁加入後一次另存。")
             return
         target, _ = QFileDialog.getSaveFileName(self, "另存標註 PDF", "annotated.pdf", "PDF files (*.pdf)")
         if not target:
             return
         target_path = Path(target)
-        marks = list(self.erase_marks)
-        remove_content = self.erase_remove_content_checkbox.isChecked()
 
         def job() -> None:
-            if marks:
-                apply_erase_then_text_overlays(
+            if marks or markups:
+                self._write_shared_page_edits(
                     self.annotation_pdf_path,
                     target_path,
-                    marks,
-                    items,
                     self.annotation_password_input.text(),
-                    remove_content,
                 )
             else:
                 add_text_overlay_annotations(
@@ -8269,23 +8838,26 @@ class VictorPdfToolsQt(QMainWindow):
         def after_save() -> None:
             self.annotation_items = []
             self.erase_marks = []
+            self.markup_items = []
             self._reset_live_annotation_placement()
             self.refresh_annotation_item_list()
             self.refresh_erase_list()
+            self.refresh_markup_list()
             self.open_pdf_as_new_tab(target_path)
 
         self.run_pdf_job(
             job,
-            f"已套用 {len(items)} 筆文字標註：{target_path.name}",
+            f"已套用文字 {len(items)}、螢光／圖形 {len(markups)}、遮擋 {len(marks)}：{target_path.name}",
             on_success=after_save,
         )
 
     def pending_annotation_overlays(self) -> list[dict]:
-        items = list(self.annotation_items)
-        current = self.collect_current_annotation_item()
-        if current is not None and (self._annotation_placed or not items):
-            items.append(current)
-        return [item for item in items if str(item.get("text") or "").strip()]
+        items = self._annotation_items_including_live(allow_empty_callout=True)
+        return [
+            item
+            for item in items
+            if str(item.get("text") or "").strip() or item.get("shape") in CALLOUT_KINDS
+        ]
 
     def changed_advanced_page_indexes(self) -> list[int]:
         pages: set[int] = set()
@@ -8296,6 +8868,137 @@ class VictorPdfToolsQt(QMainWindow):
         for page_index, _markup in self.markup_items:
             pages.add(int(page_index))
         return sorted(pages)
+
+    def callout_page_indexes(self) -> list[int]:
+        """Pages that carry a note callout, for handing those pages to someone else."""
+        pages: set[int] = set()
+        for item in self.pending_annotation_overlays():
+            if item.get("shape") in CALLOUT_KINDS:
+                pages.add(int(item.get("page_index", 0)))
+        for page_index, markup in self.markup_items:
+            if markup.kind in CALLOUT_KINDS:
+                pages.add(int(page_index))
+        return sorted(pages)
+
+    def callout_handoff_list(self, page_indexes: list[int], overlays: list[dict], markups: list[tuple[int, MarkupAnnotation]]) -> str:
+        notes_by_page: dict[int, list[tuple[tuple[float, float], str]]] = {int(index): [] for index in page_indexes}
+        for item in overlays:
+            if item.get("shape") not in CALLOUT_KINDS:
+                continue
+            page = int(item.get("page_index", 0))
+            if page not in notes_by_page:
+                continue
+            y = item.get("pointer_y")
+            if y is None:
+                y = item.get("pdf_y", 0)
+            x = item.get("pointer_x")
+            if x is None:
+                x = item.get("pdf_x", 0)
+            text = str(item.get("text") or "").strip() or "（空白）"
+            notes_by_page[page].append(((-float(y or 0), float(x or 0)), text))
+        for page_index, markup in markups:
+            if markup.kind not in CALLOUT_KINDS:
+                continue
+            page = int(page_index)
+            if page not in notes_by_page:
+                continue
+            text = str(markup.contents or "").strip() or "（空白）"
+            notes_by_page[page].append(((-float(markup.y0), float(markup.x0)), text))
+        lines = ["附註清單", ""]
+        for index in page_indexes:
+            lines.append(f"原第 {int(index) + 1} 頁")
+            ranked = sorted(notes_by_page.get(int(index)) or [], key=lambda item: item[0])
+            notes = [text for _rank, text in ranked] or ["（空白）"]
+            for number, text in enumerate(notes, start=1):
+                lines.append(f"{number}. {text}")
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+    def save_callout_pages_pdf(self) -> None:
+        source = self._advanced_pdf_path()
+        if source is None:
+            self.set_status("請先載入 PDF。")
+            return
+        page_indexes = self.callout_page_indexes()
+        if not page_indexes:
+            self.set_status("目前沒有附註。請先放下附註框或標註框，再另存這幾頁。")
+            return
+        wanted = set(page_indexes)
+        overlays = [
+            item
+            for item in self.pending_annotation_overlays()
+            if int(item.get("page_index", 0)) in wanted
+        ]
+        marks = [mark for mark in self.erase_marks if int(mark.page_index) in wanted]
+        markups = [(page, markup) for page, markup in self.markup_items if int(page) in wanted]
+        suggested = safe_output_name(f"{source.stem}-附註頁.pdf")
+        target, _ = QFileDialog.getSaveFileName(self, "另存有附註的頁", suggested, "PDF files (*.pdf)")
+        if not target:
+            return
+        target_path = Path(target)
+        password = self.advanced_password_text()
+        remove_content = True
+        if hasattr(self, "erase_remove_content_checkbox"):
+            remove_content = self.erase_remove_content_checkbox.isChecked()
+        page_count = {"value": 0}
+        list_path = target_path.with_suffix(".txt")
+        list_text = self.callout_handoff_list(page_indexes, overlays, markups)
+
+        def job() -> None:
+            page_count["value"] = apply_edits_and_extract_pages(
+                source,
+                target_path,
+                page_indexes,
+                overlays=overlays,
+                erase_marks=marks,
+                markups=markups,
+                password=password,
+                remove_content=remove_content,
+                stamp_original_pages=True,
+            )
+            list_path.write_text(list_text, encoding="utf-8")
+
+        def after_save() -> None:
+            self.open_pdf_as_new_tab(target_path)
+            numbers = "、".join(str(index + 1) for index in page_indexes)
+            self.set_status(
+                f"已擷取 {page_count['value']} 頁有附註的內容（原第 {numbers} 頁）。"
+                f"原來頁碼在頁底。清單：{list_path.name}"
+            )
+
+        self.run_pdf_job(job, "", on_success=after_save)
+
+    def restore_callout_pages_pdf(self) -> None:
+        source = self._advanced_pdf_path()
+        if source is None:
+            self.set_status("請先載入完整的原 PDF。")
+            return
+        returned, _ = QFileDialog.getOpenFileName(self, "選擇交回的附註頁", "", "PDF files (*.pdf)")
+        if not returned:
+            return
+        suggested = safe_output_name(f"{source.stem}-放回.pdf")
+        target, _ = QFileDialog.getSaveFileName(self, "按原來頁碼放回", suggested, "PDF files (*.pdf)")
+        if not target:
+            return
+        target_path = Path(target)
+        returned_path = Path(returned)
+        password = self.advanced_password_text()
+        replaced_pages = {"value": []}
+
+        def job() -> None:
+            replaced_pages["value"] = replace_pages_by_original_labels(
+                source,
+                returned_path,
+                target_path,
+                password=password,
+            )
+
+        def after_save() -> None:
+            self.open_pdf_as_new_tab(target_path)
+            numbers = "、".join(str(number) for number in replaced_pages["value"])
+            self.set_status(f"已按原來頁碼放回第 {numbers} 頁，並移除頁碼標記：{target_path.name}")
+
+        self.run_pdf_job(job, "", on_success=after_save)
 
     def save_changed_pages_pdf(self) -> None:
         source = self._advanced_pdf_path()
@@ -8339,9 +9042,13 @@ class VictorPdfToolsQt(QMainWindow):
 
         self.run_pdf_job(job, "", on_success=after_save)
 
-    def collect_current_annotation_item(self) -> dict | None:
+    def collect_current_annotation_item(self, *, allow_empty_callout: bool = False) -> dict | None:
         text = self.annotation_text_input.toPlainText().strip()
-        if not text:
+        if not text and not (
+            allow_empty_callout
+            and self._annotation_placed
+            and self.annotation_shape() in CALLOUT_KINDS
+        ):
             return None
         style = self.annotation_style_values()
         style["text"] = text
@@ -8355,7 +9062,7 @@ class VictorPdfToolsQt(QMainWindow):
                 self.set_status("請輸入標註文字後再加入。")
             return False
         self._push_annotation_undo()
-        self.annotation_items.append(item)
+        self._store_live_annotation(item)
         self._reset_live_annotation_placement()
         self._clear_annotation_draft_text()
         self.refresh_annotation_item_list()
@@ -8375,7 +9082,7 @@ class VictorPdfToolsQt(QMainWindow):
             return
         self.annotation_item_list.clear()
         for item in self.annotation_items:
-            preview = str(item.get("text") or "").replace("\n", " ")
+            preview = str(item.get("text") or "").replace("\n", " ").strip() or "（空白）"
             if len(preview) > 16:
                 preview = f"{preview[:16]}…"
             self.annotation_item_list.addItem(f"第 {int(item.get('page_index', 0)) + 1} 頁 · {preview}")
@@ -8386,7 +9093,12 @@ class VictorPdfToolsQt(QMainWindow):
     def delete_current_annotation_box(self) -> None:
         if self._annotation_placed:
             self._push_annotation_undo()
+            index = self._annotation_editing_index
+            if index is not None and 0 <= index < len(self.annotation_items):
+                del self.annotation_items[index]
+            self._annotation_editing_index = None
             self._reset_live_annotation_placement()
+            self.refresh_annotation_item_list()
             if hasattr(self, "annotation_text_input"):
                 self.annotation_text_input.blockSignals(True)
                 self.annotation_text_input.clear()
@@ -8424,6 +9136,7 @@ class VictorPdfToolsQt(QMainWindow):
             return
         self._push_annotation_undo()
         self.annotation_items = []
+        self._annotation_editing_index = None
         self.refresh_annotation_item_list()
         self.update_annotation_preview_display()
         self.set_status("已清空標註。")
