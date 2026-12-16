@@ -5405,6 +5405,8 @@ class MarkupAnnotation:
     box_height: float = 0.0
     fill_rgb: tuple[float, float, float] | None = None
     fill_none: bool = False
+    stroke: str = "solid"
+    opacity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -5862,11 +5864,101 @@ def _build_comment_polyline(markup: MarkupAnnotation) -> DictionaryObject:
     )
 
 
+def _border_style(stroke: str) -> DictionaryObject:
+    width = 3.0 if stroke == "thick" else 1.4
+    if stroke == "dashed":
+        dash: list[int] = [6, 3]
+    elif stroke == "dotted":
+        dash = [1, 2]
+    else:
+        dash = []
+    border = DictionaryObject(
+        {
+            NameObject("/W"): FloatObject(width),
+            NameObject("/S"): NameObject("/D" if dash else "/S"),
+        }
+    )
+    if dash:
+        border[NameObject("/D")] = ArrayObject([NumberObject(item) for item in dash])
+    return border
+
+
+def _styled_rule_annotations(markup: MarkupAnnotation) -> list[DictionaryObject]:
+    """Draw underline and strikeout styles viewers would otherwise flatten to one solid line."""
+
+    left, bottom, right, top = _normalized_rect(markup.x0, markup.y0, markup.x1, markup.y1)
+    color = _color_array(markup.color_rgb)
+    stroke = markup.stroke or "solid"
+    if markup.kind == "strikeout":
+        mid = (bottom + top) / 2
+        baselines = [mid - 1.6, mid + 1.6] if stroke == "double" else [mid]
+    else:
+        baselines = [bottom + 1.2, bottom + 4.2] if stroke == "double" else [bottom + 1.2]
+    width = 2.4 if stroke == "thick" else 1.1
+    annotations: list[DictionaryObject] = []
+    for baseline in baselines:
+        if stroke == "wavy":
+            points: list[FloatObject] = []
+            step = 3.0
+            x = left
+            phase = 0
+            while x <= right:
+                points.extend([FloatObject(x), FloatObject(baseline + (1.6 if phase % 2 == 0 else -1.6))])
+                x += step
+                phase += 1
+            if len(points) < 4:
+                continue
+            ink = DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/Annot"),
+                    NameObject("/Subtype"): NameObject("/Ink"),
+                    NameObject("/Rect"): ArrayObject(
+                        [
+                            FloatObject(left),
+                            FloatObject(baseline - 3),
+                            FloatObject(right),
+                            FloatObject(baseline + 3),
+                        ]
+                    ),
+                    NameObject("/InkList"): ArrayObject([ArrayObject(points)]),
+                    NameObject("/C"): color,
+                    NameObject("/BS"): DictionaryObject({NameObject("/W"): FloatObject(width)}),
+                    NameObject("/F"): NumberObject(4),
+                }
+            )
+            annotations.append(ink)
+            continue
+        line = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Annot"),
+                NameObject("/Subtype"): NameObject("/Line"),
+                NameObject("/L"): ArrayObject(
+                    [FloatObject(left), FloatObject(baseline), FloatObject(right), FloatObject(baseline)]
+                ),
+                NameObject("/Rect"): ArrayObject(
+                    [
+                        FloatObject(left),
+                        FloatObject(baseline - 4),
+                        FloatObject(right),
+                        FloatObject(baseline + 4),
+                    ]
+                ),
+                NameObject("/C"): color,
+                NameObject("/BS"): _border_style("thick" if stroke == "thick" else stroke),
+                NameObject("/F"): NumberObject(4),
+            }
+        )
+        annotations.append(line)
+    return annotations
+
+
 def iter_markup_pdf_annotations(markup: MarkupAnnotation) -> list[DictionaryObject]:
     if markup.kind == "comment":
         return [_build_comment_square(markup), _build_comment_polyline(markup), _build_box_freetext(markup)]
     if markup.kind in {"speech", "cloud"}:
         return [_build_shape_polygon(markup), _build_box_freetext(markup)]
+    if markup.kind in {"underline", "strikeout"} and (markup.stroke or "solid") != "solid":
+        return _styled_rule_annotations(markup)
     return [build_markup_annotation(markup)]
 
 
@@ -5906,6 +5998,8 @@ def build_markup_annotation(markup: MarkupAnnotation) -> DictionaryObject:
                 NameObject("/F"): NumberObject(4),
             }
         )
+        if kind == "highlight":
+            annotation[NameObject("/CA")] = FloatObject(min(max(markup.opacity, 0.05), 1.0))
         if markup.contents:
             annotation[NameObject("/Contents")] = TextStringObject(markup.contents)
         return annotation
@@ -5920,9 +6014,7 @@ def build_markup_annotation(markup: MarkupAnnotation) -> DictionaryObject:
                     [FloatObject(left), FloatObject(bottom), FloatObject(right), FloatObject(top)]
                 ),
                 NameObject("/C"): color,
-                NameObject("/BS"): DictionaryObject(
-                    {NameObject("/W"): NumberObject(2), NameObject("/S"): NameObject("/S")}
-                ),
+                NameObject("/BS"): _border_style(markup.stroke or "solid"),
                 NameObject("/F"): NumberObject(4),
             }
         )
@@ -5954,7 +6046,7 @@ def build_markup_annotation(markup: MarkupAnnotation) -> DictionaryObject:
                     ]
                 ),
                 NameObject("/C"): color,
-                NameObject("/BS"): DictionaryObject({NameObject("/W"): NumberObject(2)}),
+                NameObject("/BS"): _border_style(markup.stroke or "solid"),
                 NameObject("/F"): NumberObject(4),
             }
         )

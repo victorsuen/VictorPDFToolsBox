@@ -1869,6 +1869,7 @@ class VictorPdfToolsQt(QMainWindow):
         self.markup_color_rgb = MARKUP_COLOR_PRESETS["yellow"]
         self.markup_fill_rgb = (1.0, 1.0, 1.0)
         self.markup_fill_none = False
+        self._markup_opacity = 0.35
         self.crop_pdf_path: Path | None = None
         self.crop_page_count = 0
         self.crop_page_size = (0.0, 0.0)
@@ -3848,6 +3849,36 @@ class VictorPdfToolsQt(QMainWindow):
         except Exception as exc:
             self.show_error(exc)
 
+    def _draw_rule(self, draw, x0: float, x1: float, y: float, fill, stroke: str, width: int) -> None:
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if stroke == "double":
+            self._draw_rule(draw, x0, x1, y - 2, fill, "solid", max(1, width - 1))
+            self._draw_rule(draw, x0, x1, y + 2, fill, "solid", max(1, width - 1))
+            return
+        if stroke == "wavy":
+            step = 4
+            x = x0
+            up = True
+            while x < x1:
+                nxt = min(x + step, x1)
+                y2 = y - 2 if up else y + 2
+                draw.line((x, y, nxt, y2), fill=fill, width=max(1, width - 1))
+                x = nxt
+                y = y2
+                up = not up
+            return
+        if stroke in {"dashed", "dotted"}:
+            gap = 3 if stroke == "dotted" else 6
+            mark = 2 if stroke == "dotted" else 8
+            x = x0
+            while x < x1:
+                nxt = min(x + mark, x1)
+                draw.line((x, y, nxt, y), fill=fill, width=width)
+                x = nxt + gap
+            return
+        draw.line((x0, y, x1, y), fill=fill, width=width)
+
     def _draw_markups_on_image(
         self,
         image: Image.Image,
@@ -3874,19 +3905,22 @@ class VictorPdfToolsQt(QMainWindow):
             ix0, iy0 = to_image(markup.x0, markup.y0)
             ix1, iy1 = to_image(markup.x1, markup.y1)
             box = (min(ix0, ix1), min(iy0, iy1), max(ix0, ix1), max(iy0, iy1))
+            stroke = getattr(markup, "stroke", "solid") or "solid"
+            line_width = 5 if stroke == "thick" else 2
             if markup.kind == "highlight":
-                draw.rectangle(box, fill=(red, green, blue, 90))
+                alpha = int(255 * min(max(getattr(markup, "opacity", 0.35), 0.05), 1.0))
+                draw.rectangle(box, fill=(red, green, blue, alpha))
             elif markup.kind == "underline":
-                draw.line((box[0], box[3], box[2], box[3]), fill=(red, green, blue, 255), width=3)
+                self._draw_rule(draw, box[0], box[2], box[3], (red, green, blue, 255), stroke, line_width)
             elif markup.kind == "strikeout":
                 mid = (box[1] + box[3]) / 2
-                draw.line((box[0], mid, box[2], mid), fill=(red, green, blue, 255), width=3)
+                self._draw_rule(draw, box[0], box[2], mid, (red, green, blue, 255), stroke, line_width)
             elif markup.kind == "rect":
-                draw.rectangle(box, outline=(red, green, blue, 255), width=2)
+                draw.rectangle(box, outline=(red, green, blue, 255), width=line_width)
             elif markup.kind == "ellipse":
                 draw.ellipse(box, outline=(red, green, blue, 255), width=2)
             elif markup.kind in {"line", "arrow"}:
-                draw.line((ix0, iy0, ix1, iy1), fill=(red, green, blue, 255), width=2)
+                draw.line((ix0, iy0, ix1, iy1), fill=(red, green, blue, 255), width=line_width)
                 if markup.kind == "arrow":
                     self._draw_arrow_head(draw, ix0, iy0, ix1, iy1, (red, green, blue, 255))
             elif markup.kind == "note":
@@ -8620,6 +8654,8 @@ class VictorPdfToolsQt(QMainWindow):
             x1=x1,
             y1=y1,
             color_rgb=self.markup_color_rgb,
+            stroke=getattr(self, "_markup_stroke", "solid") or "solid",
+            opacity=float(getattr(self, "_markup_opacity", 0.35)),
         )
         self._push_markup_undo()
         self.markup_items.append((page_index, markup))
